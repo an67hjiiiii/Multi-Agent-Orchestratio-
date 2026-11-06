@@ -1,4 +1,6 @@
 import type {
+  ConversationDetail,
+  ConversationSummary,
   HealthResponse,
   OwnerScopedRetrievalClient,
   RunListItem,
@@ -75,7 +77,10 @@ export const api = {
     request<SourceChunk>(`/chunks/${encodeURIComponent(chunkId)}`),
   listRuns: () => request<RunListItem[]>("/runs"),
   getRun: (runId: string) => request<RunRecord>(`/runs/${encodeURIComponent(runId)}`),
-  chat: (body: { message: string; condition: string; provider: string }) =>
+  listConversations: () => request<ConversationSummary[]>("/conversations"),
+  getConversation: (conversationId: string) =>
+    request<ConversationDetail>(`/conversations/${encodeURIComponent(conversationId)}`),
+  chat: (body: { message: string; condition?: string; provider?: string; conversation_id?: string; product_mode?: boolean }) =>
     request<RunRecord>("/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

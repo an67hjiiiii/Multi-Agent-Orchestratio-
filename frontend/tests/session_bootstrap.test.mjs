@@ -24,6 +24,10 @@ test("guest session does not request private sources or runs", async () => {
       calls.push("runs");
       return [];
     },
+    async listConversations() {
+      calls.push("conversations");
+      return [];
+    },
   });
 
   assert.deepEqual(calls, ["session", "health"]);
@@ -55,13 +59,17 @@ test("protected requests begin only after session restoration succeeds", async (
       calls.push("runs");
       return [];
     },
+    async listConversations() {
+      calls.push("conversations");
+      return [];
+    },
   });
 
   assert.deepEqual(calls, ["session"]);
   completeSession({ authenticated: true, user: { user_id: "user-1", role: "USER" } });
   const result = await boot;
 
-  assert.deepEqual(calls, ["session", "health", "sources", "runs"]);
+  assert.deepEqual(calls, ["session", "health", "sources", "conversations"]);
   assert.equal(result.authenticated, true);
 });
 
@@ -86,10 +94,29 @@ test("expired session skips private requests and still loads public health", asy
       calls.push("runs");
       return [];
     },
+    async listConversations() {
+      calls.push("conversations");
+      return [];
+    },
   });
 
   assert.deepEqual(calls, ["session", "health"]);
   assert.equal(result.authenticated, false);
+});
+
+test("research mode keeps run-history bootstrap instead of product conversations", async () => {
+  const calls = [];
+  const result = await bootstrapWorkspace({
+    async currentSession() { calls.push("session"); return { authenticated: true, user: { user_id: "user-1", role: "USER" } }; },
+    async health() { calls.push("health"); return { ok: true }; },
+    async listSources() { calls.push("sources"); return { sources: [] }; },
+    async listRuns() { calls.push("runs"); return []; },
+    async listConversations() { calls.push("conversations"); return []; },
+  }, { researchMode: true });
+
+  assert.deepEqual(calls, ["session", "health", "sources", "runs"]);
+  assert.equal(result.history.status, "fulfilled");
+  assert.equal(result.conversations, null);
 });
 
 test("Vite HTML shell loads the React application entry", async () => {

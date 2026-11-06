@@ -23,6 +23,7 @@ from app.research.decomposer import (
 )
 from app.research.normalizer import normalize_tasks
 from app.research.obligation_concern_extraction import extract_obligations_and_concerns
+from app.research.product_intents import product_help_response
 from app.research.plan_verification import (
     repair_preservation_contract,
     decide_repair,
@@ -89,6 +90,7 @@ class ResearchPipeline:
         source_ids: list[str] | None = None,
         conversation_context: ConversationContext | str | None = None,
         conversation_id: str | None = None,
+        product_mode: bool = False,
     ) -> dict:
         condition = condition.upper()
         if condition not in CONDITIONS:
@@ -189,6 +191,25 @@ class ResearchPipeline:
         persist_lifecycle("RUNNING")
         event("lifecycle_transition", from_status="PENDING", to_status="RUNNING")
         try:
+            product_help = product_help_response(query) if product_mode else None
+            if product_help is not None:
+                intent, answer = product_help
+                task = Task(task_id="T1", goal=query, domain="general")
+                result = TaskResult(
+                    task_id=task.task_id,
+                    domain=task.domain,
+                    status="COMPLETE",
+                    answer=answer,
+                )
+                event(
+                    "product_help_response",
+                    intent=intent,
+                    source_grounding_required=False,
+                )
+                event("task_completed", result=asdict(result))
+                event("run_finished", status="COMPLETE", lifecycle_status="COMPLETED")
+                return finalize("COMPLETE", answer, [task], [result])
+
             all_chunks = self.source_store.chunks(source_ids)
             if condition == "A":
                 r0 = time.perf_counter()

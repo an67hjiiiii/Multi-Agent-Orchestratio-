@@ -88,6 +88,15 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 3p
 .welcome-prompts { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 26px; }
 .welcome-prompts span { padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: white; color: var(--ink-soft); font-size: 11px; }
 .conversation-thread { animation: appear .18s ease-out; }
+.product-conversation-thread { display: grid; gap: 13px; animation: appear .18s ease-out; }
+.product-conversation-loading { max-width: 790px; margin: 8vh auto; color: var(--ink-faint); font-size: 13px; }
+.product-user-message { max-width: 92%; margin-left: auto; }
+.product-answer { padding: 20px 18px 17px; border: 1px solid var(--line); border-radius: 9px; background: white; }
+.product-answer-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.product-answer-copy { margin: 15px 0 0; }
+.product-citations { margin: 14px 0 0; }
+.product-run-details { margin: 13px 0 0; }
+.product-pending-message { border-color: #cbe1df; }
 @keyframes appear { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 .user-message { padding: 17px 18px; border: 1px solid var(--line); border-radius: 9px; background: white; }
 .message-topline { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

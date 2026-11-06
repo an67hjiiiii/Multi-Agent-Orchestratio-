@@ -1,12 +1,13 @@
 import { useRef, useState } from "react";
 
 interface ChatComposerProps {
+  researchMode: boolean;
   isRunning: boolean;
   isImporting: boolean;
   onSubmit: (message: string) => Promise<void>;
   onImport: (file: File) => Promise<void>;
 }
-export function ChatComposer({ isRunning, isImporting, onSubmit, onImport }: ChatComposerProps) {
+export function ChatComposer({ researchMode, isRunning, isImporting, onSubmit, onImport }: ChatComposerProps) {
   const [message, setMessage] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -24,7 +25,7 @@ export function ChatComposer({ isRunning, isImporting, onSubmit, onImport }: Cha
   return (
     <div className="composer-region">
       <div className="composer-hint" id="composer-help">
-        <span>Ask against your local research corpus</span>
+        <span>{researchMode ? "Ask against your local research corpus" : "Ask a question grounded in your knowledge"}</span>
         <span className="composer-shortcut">Enter to run · Shift + Enter for a new line</span>
       </div>
       <form
@@ -57,11 +58,11 @@ export function ChatComposer({ isRunning, isImporting, onSubmit, onImport }: Cha
           {isImporting ? "…" : "＋"}
         </button>
         <textarea
-          aria-label="Research question"
+          aria-label={researchMode ? "Research question" : "Message CAP1_AI"}
           aria-describedby="composer-help"
           value={message}
           rows={1}
-          placeholder="Ask a question about the current corpus…"
+          placeholder={researchMode ? "Ask a question about the current corpus…" : "Ask about your knowledge…"}
           disabled={isRunning}
           onChange={(event) => setMessage(event.target.value)}
           onKeyDown={(event) => {
@@ -72,7 +73,7 @@ export function ChatComposer({ isRunning, isImporting, onSubmit, onImport }: Cha
           }}
         />
         <button className="send-button" type="submit" disabled={isRunning || !message.trim()}>
-          {isRunning ? "Running…" : "Run"}
+          {isRunning ? (researchMode ? "Running…" : "Thinking…") : (researchMode ? "Run" : "Send")}
           <span aria-hidden="true">↗</span>
         </button>
       </form>

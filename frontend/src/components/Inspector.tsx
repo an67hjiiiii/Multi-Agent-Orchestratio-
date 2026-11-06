@@ -5,6 +5,7 @@ import { ownerScopedRetrieval } from "../lib/api";
 import { StatusBadge } from "./StatusBadge";
 
 interface InspectorProps {
+  researchMode: boolean;
   run: RunRecord | null;
   sources: SourceSummary[];
   activeTab: InspectorTab;
@@ -324,7 +325,7 @@ function EmptyPanel({ title, copy }: { title: string; copy: string }) {
   return <div className="inspector-empty"><strong>{title}</strong><span>{copy}</span></div>;
 }
 
-export function Inspector({ run, sources, activeTab, onTabChange }: InspectorProps) {
+export function Inspector({ researchMode, run, sources, activeTab, onTabChange }: InspectorProps) {
   return (
     <aside className="inspector" aria-label="Run inspector">
       <div className="inspector-header">
@@ -353,7 +354,7 @@ export function Inspector({ run, sources, activeTab, onTabChange }: InspectorPro
         {activeTab === "sources" && <SourcesPanel sources={sources} />}
         {activeTab === "metrics" && <MetricsPanel run={run} />}
       </div>
-      {run && (
+      {researchMode && run && (
         <div className="inspector-footer">
           <span>{run.provider ?? "provider unknown"}</span>
           <span>{run.model ?? "model unknown"}</span>

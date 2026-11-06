@@ -1,4 +1,4 @@
-import type { HealthResponse, RunListItem, SourcesResponse } from "../types/api";
+import type { ConversationSummary, HealthResponse, RunListItem, SourcesResponse } from "../types/api";
 
 type Settled<T> = PromiseSettledResult<T>;
 
@@ -8,6 +8,7 @@ export interface SessionBootstrapResult {
   health: Settled<HealthResponse>;
   sources: Settled<SourcesResponse> | null;
   history: Settled<RunListItem[]> | null;
+  conversations: Settled<ConversationSummary[]> | null;
 }
 
 export function bootstrapWorkspace(api: {
@@ -15,4 +16,5 @@ export function bootstrapWorkspace(api: {
   health: () => Promise<HealthResponse>;
   listSources: () => Promise<SourcesResponse>;
   listRuns: () => Promise<RunListItem[]>;
-}): Promise<SessionBootstrapResult>;
+  listConversations: () => Promise<ConversationSummary[]>;
+}, options?: { researchMode?: boolean }): Promise<SessionBootstrapResult>;

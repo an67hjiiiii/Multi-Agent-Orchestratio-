@@ -125,6 +125,7 @@ export interface RunRecord {
   provider?: string;
   model?: string;
   query?: string;
+  conversation_id?: string;
   status: RunStatus;
   answer?: string;
   source_snapshot_id?: string;
@@ -135,6 +136,28 @@ export interface RunRecord {
   events?: RunEvent[];
   effective_config?: EffectiveConfig;
   error?: string;
+}
+
+export interface ConversationMessage {
+  message_id: string;
+  conversation_id: string;
+  sequence_number: number;
+  role: "USER" | "ASSISTANT";
+  content: string;
+  created_at?: string;
+  run_id?: string | null;
+}
+
+export interface ConversationSummary {
+  conversation_id: string;
+  title?: string;
+  created_at?: string;
+  updated_at?: string;
+  first_message?: string;
+}
+
+export interface ConversationDetail extends ConversationSummary {
+  messages: ConversationMessage[];
 }
 
 export interface RunListItem {

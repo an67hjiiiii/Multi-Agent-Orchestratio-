@@ -176,10 +176,11 @@ def owner_conversation_store(user: dict):
 
 class ChatRequest(BaseModel):
     message: str
-    condition: str = "A"
+    condition: str | None = None
     provider: str | None = None
     conversation_id: str | None = None
     source_ids: list[str] | None = None
+    product_mode: bool = False
 
 class SourceTextRequest(BaseModel):
     source_name: str
@@ -304,7 +305,17 @@ async def chat(body: ChatRequest, request: Request):
         raise HTTPException(400, "message is required")
     try:
         user = current_user(request)
-        RuntimeConfig.from_env().assert_condition(body.condition.upper())
+        runtime_config = RuntimeConfig.from_env()
+        if body.condition is not None:
+            condition = body.condition.upper()
+        elif body.product_mode:
+            configured_product_condition = os.getenv("PRODUCT_CONDITION", "").strip().upper()
+            condition = configured_product_condition or (
+                "C" if runtime_config.implementation_profile in {"m1", "m2", "dev"} else "A"
+            )
+        else:
+            condition = "A"
+        runtime_config.assert_condition(condition)
         conversations = owner_conversation_store(user)
         if body.conversation_id:
             if conversations.get(body.conversation_id) is None:
@@ -320,11 +331,12 @@ async def chat(body: ChatRequest, request: Request):
         conversations.add_message(conversation_id, "USER", body.message.strip())
         run = await owner_pipeline(user, conversation_id).run(
             body.message.strip(),
-            body.condition,
+            condition,
             body.provider,
             source_ids=selected_source_ids,
             conversation_context=conversation_context,
             conversation_id=conversation_id,
+            product_mode=body.product_mode,
         )
         conversations.add_message(
             conversation_id,

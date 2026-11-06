@@ -1,4 +1,4 @@
-export async function bootstrapWorkspace(api) {
+export async function bootstrapWorkspace(api, { researchMode = false } = {}) {
   let session;
   try {
     session = await api.currentSession();
@@ -11,6 +11,7 @@ export async function bootstrapWorkspace(api) {
       health,
       sources: null,
       history: null,
+      conversations: null,
     };
   }
 
@@ -22,19 +23,21 @@ export async function bootstrapWorkspace(api) {
       health,
       sources: null,
       history: null,
+      conversations: null,
     };
   }
 
-  const [health, sources, history] = await Promise.allSettled([
+  const [health, sources, navigation] = await Promise.allSettled([
     api.health(),
     api.listSources(),
-    api.listRuns(),
+    researchMode ? api.listRuns() : api.listConversations(),
   ]);
   return {
     authenticated: true,
     user: session.user,
     health,
     sources,
-    history,
+    history: researchMode ? navigation : null,
+    conversations: researchMode ? null : navigation,
   };
 }

@@ -1,9 +1,15 @@
-import type { RunMetrics, RunRecord, RunStatus } from "../types/api";
+import type { ConversationDetail, ConversationMessage, RunMetrics, RunRecord, RunStatus } from "../types/api";
 import { ChatComposer } from "./ChatComposer";
 import { getStatusTone, normalizeStatus, StatusBadge } from "./StatusBadge";
+import { messagesForConversation, productAnswerText } from "../app/chatModel.mjs";
 
 interface ChatPanelProps {
+  researchMode: boolean;
   run: RunRecord | null;
+  conversation: ConversationDetail | null;
+  conversationRuns: Record<string, RunRecord>;
+  activeConversationId?: string | null;
+  onSelectRun: (runId: string) => void;
   pendingQuestion?: string | null;
   condition?: string;
   provider?: string;
@@ -127,11 +133,11 @@ function AnswerBlock({ run, citations }: { run: RunRecord; citations: string[] }
   );
 }
 
-function PendingAnswer() {
+function PendingAnswer({ researchMode = true }: { researchMode?: boolean }) {
   return (
     <section className="answer-block answer-pending" aria-label="Answer in progress">
       <div className="answer-heading">
-        <div className="answer-heading-identity"><span className="answer-avatar" aria-hidden="true">LR</span><div><span className="message-label">Research answer</span><span className="answer-meta">Waiting for the bounded local run</span></div></div>
+        <div className="answer-heading-identity"><span className="answer-avatar" aria-hidden="true">{researchMode ? "LR" : "AI"}</span><div><span className="message-label">{researchMode ? "Research answer" : "CAP1_AI"}</span><span className="answer-meta">{researchMode ? "Waiting for the bounded local run" : "Preparing a grounded response"}</span></div></div>
         <StatusBadge status="RUNNING" />
       </div>
       <p className="answer-copy answer-copy-muted">Retrieving local evidence and validating citations…</p>
@@ -139,8 +145,88 @@ function PendingAnswer() {
   );
 }
 
+function ProductConversation({
+  conversation,
+  conversationRuns,
+  activeConversationId,
+  pendingQuestion,
+  isRunning,
+  onSelectRun,
+}: {
+  conversation: ConversationDetail | null;
+  conversationRuns: Record<string, RunRecord>;
+  activeConversationId: string | null;
+  pendingQuestion: string | null;
+  isRunning: boolean;
+  onSelectRun: (runId: string) => void;
+}) {
+  if (activeConversationId && !conversation) {
+    return <div className="product-conversation-loading" role="status">Loading conversation…</div>;
+  }
+  const messages = messagesForConversation(conversation, activeConversationId);
+  if (messages.length === 0 && !pendingQuestion && !isRunning) {
+    return (
+      <div className="welcome-state">
+        <div className="welcome-kicker">CAP1_AI · LOCAL KNOWLEDGE</div>
+        <h2>Ask about your knowledge.</h2>
+        <p>Upload a source or ask a question grounded in the READY sources in your private workspace.</p>
+        <div className="welcome-prompts" aria-label="Example questions">
+          <span>“What database is authoritative for product state?”</span>
+          <span>“What does the architecture source say about the API?”</span>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <article className="product-conversation-thread">
+      {messages.map((message: ConversationMessage) => {
+        if (message.role === "USER") {
+          return (
+            <div className="user-message product-user-message" key={message.message_id}>
+              <span className="message-label">You</span>
+              <p>{message.content}</p>
+            </div>
+          );
+        }
+        const run = message.run_id ? conversationRuns[message.run_id] : undefined;
+        const citations = Array.from(new Set((run?.task_results ?? []).flatMap((result) => result.citations ?? [])));
+        return (
+          <section className={`product-answer answer-${getStatusTone(run?.status ?? "COMPLETE")}`} key={message.message_id}>
+            <div className="product-answer-heading">
+              <div className="answer-heading-identity">
+                <span className="answer-avatar" aria-hidden="true">AI</span>
+                <div><span className="message-label">CAP1_AI</span><span className="answer-meta">Grounded response</span></div>
+              </div>
+              {run && <StatusBadge status={run.status} />}
+            </div>
+            <p className="answer-copy product-answer-copy">{productAnswerText(message.content, run ?? null)}</p>
+            {citations.length > 0 && (
+              <div className="answer-citations product-citations">
+                <span className="citation-label">Sources</span>
+                {citations.map((citation) => <span className="citation-chip" key={citation}>{citation}</span>)}
+              </div>
+            )}
+            {run && <button type="button" className="text-button product-run-details" onClick={() => onSelectRun(run.run_id)}>Open run details</button>}
+          </section>
+        );
+      })}
+      {pendingQuestion && (
+        <>
+          <div className="user-message product-user-message product-pending-message"><span className="message-label">You</span><p>{pendingQuestion}</p></div>
+          {isRunning && <PendingAnswer researchMode={false} />}
+        </>
+      )}
+    </article>
+  );
+}
+
 export function ChatPanel({
+  researchMode,
   run,
+  conversation,
+  conversationRuns,
+  onSelectRun,
+  activeConversationId = null,
   pendingQuestion = null,
   condition = "A",
   provider = "local",
@@ -157,8 +243,8 @@ export function ChatPanel({
     <main className="chat-panel">
       <div className="chat-header">
         <div>
-          <p className="eyebrow">M0 research console</p>
-          <h1>Explore your evidence</h1>
+          <p className="eyebrow">{researchMode ? "M0 research console" : "CAP1_AI / Local RAG Lab"}</p>
+          <h1>{researchMode ? "Explore your evidence" : "Conversation Workspace"}</h1>
         </div>
         <div className="chat-header-note">
           <StatusBadge status={status} compact />
@@ -167,6 +253,17 @@ export function ChatPanel({
       </div>
 
       <div className="conversation" aria-live="polite" aria-busy={isRunning}>
+        {!researchMode ? (
+          <ProductConversation
+            conversation={conversation}
+            conversationRuns={conversationRuns}
+            activeConversationId={activeConversationId}
+            pendingQuestion={pendingQuestion}
+            isRunning={isRunning}
+            onSelectRun={onSelectRun}
+          />
+        ) : (
+        <>
         {!run && !pendingQuestion && !isRunning ? (
           <div className="welcome-state">
             <div className="welcome-kicker">LOCAL MULTI-AGENT RAG</div>
@@ -200,11 +297,13 @@ export function ChatPanel({
             <span>Running the local pipeline and assembling evidence…</span>
           </div>
         )}
+        </>
+        )}
       </div>
 
       <div className="composer-dock">
         {sourceNotice && <div className="source-notice" role="status">{sourceNotice}</div>}
-        <ChatComposer isRunning={isRunning} isImporting={isImporting} onSubmit={onSubmit} onImport={onImport} />
+        <ChatComposer researchMode={researchMode} isRunning={isRunning} isImporting={isImporting} onSubmit={onSubmit} onImport={onImport} />
       </div>
     </main>
   );
