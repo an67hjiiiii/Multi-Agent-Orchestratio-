@@ -2,7 +2,7 @@ from __future__ import annotations
 import json
 import re
 from copy import deepcopy
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -125,11 +125,13 @@ TASK_PLAN_RESPONSE_SCHEMA = {
     "additionalProperties": False,
 }
 PLANNER_SYSTEM_PROMPT = (
-    "TASK_PLAN_BUILDER. Return exactly one JSON object matching the task-plan "
-    "schema. Preserve explicit obligations and dependencies; do not add "
+    "TASK_PLAN_BUILDER. Return exactly one compact JSON object matching the "
+    "task-plan schema. Preserve explicit obligations and dependencies; keep "
+    "goals concise and evidence_needs as short subject-specific search phrases, "
+    "not explanations. Do not omit subjects or constraints. Do not add "
     "verification, repair, worker, dispatch, or execution fields."
 )
-TASK_PLAN_PROMPT_VERSION = "task-plan-explicit-coverage-preserving-repair-v4"
+TASK_PLAN_PROMPT_VERSION = "task-plan-explicit-coverage-compact-semantic-repair-v6"
 _TASK_ROOT_FIELDS = frozenset({"tasks"})
 _TASK_FIELDS = frozenset(
     {"task_id", "id", "goal", "domain", "depends_on", "evidence_needs", "covers_obligations", "covers_concerns"}
@@ -247,22 +249,18 @@ def build_task_plan_prompt(
 
     understanding = understand_request(request)
     obligations, concerns = _format_requirements(extraction)
-    requirements = {
-        "required_obligation_ids": [item.obligation_id for item in extraction.obligations if item.required] if extraction else [],
-        "required_concern_ids": [item.concern_id for item in extraction.concerns] if extraction else [],
-        "obligations": [vars(item) for item in extraction.obligations] if extraction else [],
-        "concerns": [vars(item) for item in extraction.concerns] if extraction else [],
-    }
     return (
         "OUTPUT PROTOCOL:\n"
-        "Return exactly one JSON object and no markdown or explanation.\n"
-        f"Schema: {TASK_PLAN_SCHEMA}\n\n"
+        "Return exactly one JSON object and no markdown or explanation. Use root key tasks; "
+        "each task must include task_id, goal, domain, depends_on, evidence_needs, "
+        "covers_obligations, and covers_concerns.\n\n"
         "RULES:\n"
         "- Keep obligations and concerns distinct from tasks.\n"
-        "- Return covers_obligations and covers_concerns on every task. The union "
-        "of covers_obligations must include every required_obligation_id; the "
-        "union of covers_concerns must include every required_concern_id. Use "
-        "only IDs in REQUIREMENTS JSON; never invent IDs, repeat an ID within "
+        "- Return covers_obligations and covers_concerns on every task. The "
+        "covers_obligations union must include every ID marked required=true "
+        "under EXPLICIT OBLIGATIONS; the covers_concerns union must include "
+        "every ID under EXPLICIT CONCERNS. IDs in both coverage arrays must "
+        "come from those sections; never invent IDs, repeat an ID within "
         "one coverage array, or omit a required ID from the plan union. "
         "A domainless obligation is not optional: required=true still applies. "
         "Group related obligations where valid, including process/output work, "
@@ -276,6 +274,9 @@ def build_task_plan_prompt(
         "- Every explicit concern must be retained in at least one task.goal. "
         "Use its full subject text, not only its ID or evidence_needs; keep its "
         "domain when it is not general.\n"
+        "- Keep goal wording concise while retaining all required subjects and "
+        "constraints. Keep evidence_needs to short, subject-specific search "
+        "phrases, not explanations. Prefer compact JSON.\n"
         "- Preserve request-stated dependency direction in depends_on.\n"
         "- depends_on entries must be exact IDs of tasks in this plan, never "
         "names or descriptions. Do not invent ordering when none is required.\n"
@@ -296,8 +297,6 @@ def build_task_plan_prompt(
         f"{obligations}\n\n"
         "EXPLICIT CONCERNS:\n"
         f"{concerns}\n\n"
-        "REQUIREMENTS JSON:\n"
-        f"{json.dumps(requirements, ensure_ascii=False)}\n\n"
         "PLANNING EVIDENCE (guidance only; never a new requirement):\n"
         f"{planning_context.strip() or 'none'}"
     )
@@ -312,13 +311,7 @@ def _decode_task_plan_payload(payload: Mapping[str, Any] | str) -> Mapping[str, 
     try:
         decoded = decode_structured_json(text)
     except json.JSONDecodeError:
-        fenced = re.fullmatch(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
-        if not fenced:
-            raise ValueError("task plan output must be exactly one JSON object") from None
-        try:
-            decoded = decode_structured_json(fenced.group(1))
-        except json.JSONDecodeError:
-            raise ValueError("task plan output must be exactly one JSON object") from None
+        raise ValueError("task plan output must be exactly one JSON object") from None
     if not isinstance(decoded, Mapping):
         raise ValueError("task plan output must be a JSON object")
     return decoded
@@ -498,6 +491,67 @@ def build_task_plan_repair_prompt(
     )
 
 
+def build_semantic_task_plan_repair_prompt(
+    plan: TaskPlan,
+    verifier_diagnostics: Sequence[str],
+    *,
+    missing_obligation_ids: Sequence[str] = (),
+    missing_concern_ids: Sequence[str] = (),
+) -> str:
+    """Build a compact, evidence-bounded repair for a parsed TaskPlan.
+
+    The canonical JSON Schema is sent separately through the provider's
+    structured ``format`` field.  Only the parsed plan, exact verifier errors,
+    and definitions for requirements that need repair belong in this prompt.
+    """
+
+    task_plan = {
+        "tasks": [
+            {
+                "task_id": task.task_id,
+                "goal": task.goal,
+                "domain": task.domain,
+                "depends_on": list(task.depends_on),
+                "evidence_needs": list(task.evidence_needs),
+                "covers_obligations": list(task.covers_obligations or []),
+                "covers_concerns": list(task.covers_concerns or []),
+            }
+            for task in plan.tasks
+        ]
+    }
+    missing_obligations = set(missing_obligation_ids)
+    missing_concerns = set(missing_concern_ids)
+    definitions = []
+    for obligation in plan.obligations:
+        if obligation.obligation_id in missing_obligations:
+            definitions.append(
+                f"{obligation.obligation_id} (required={str(obligation.required).lower()}): "
+                f"{obligation.description}"
+            )
+    for concern in plan.concerns:
+        if concern.concern_id in missing_concerns:
+            definitions.append(
+                f"{concern.concern_id} (domain={concern.domain}): "
+                f"{concern.description}"
+            )
+
+    diagnostics = "\n".join(f"- {item}" for item in verifier_diagnostics) or "- none"
+    definition_block = "\n".join(definitions) or "none"
+    return (
+        "Fix only the listed verification issues. Return the complete corrected "
+        "TaskPlan JSON using the supplied structured schema. Preserve unaffected "
+        "tasks, IDs, domains, dependencies, evidence_needs, coverage, and the "
+        "subject and polarity of each required definition. Do not invent requirements, "
+        "evidence, task IDs, or dependency edges.\n\n"
+        "CURRENT TASK PLAN:\n"
+        f"{json.dumps(task_plan, ensure_ascii=False, separators=(',', ':'))}\n\n"
+        "VERIFIER DIAGNOSTICS:\n"
+        f"{diagnostics}\n\n"
+        "REQUIRED DEFINITIONS:\n"
+        f"{definition_block}"
+    )
+
+
 def _safe_warning(error: BaseException) -> str:
     message = str(error).strip() or type(error).__name__
     message = re.sub(
@@ -508,14 +562,26 @@ def _safe_warning(error: BaseException) -> str:
     return f"{type(error).__name__}: {message[:300]}"
 
 
-async def generate_task_plan(provider: Any, *, user: str, extraction: ObligationConcernExtraction | None = None):
+async def generate_task_plan(
+    provider: Any,
+    *,
+    user: str,
+    extraction: ObligationConcernExtraction | None = None,
+    max_output_tokens: int | None = None,
+):
     structured = getattr(provider, "generate_structured", None)
     if callable(structured):
-        return await structured(
-            system=PLANNER_SYSTEM_PROMPT,
-            user=user,
-            response_schema=task_plan_response_schema(extraction),
-        )
+        kwargs = {
+            "system": PLANNER_SYSTEM_PROMPT,
+            "user": user,
+            "response_schema": task_plan_response_schema(extraction),
+        }
+        if (
+            max_output_tokens is not None
+            and getattr(provider, "supports_per_call_output_tokens", False)
+        ):
+            kwargs["max_output_tokens"] = max_output_tokens
+        return await structured(**kwargs)
     # Keep scripted test providers compatible; live Ollama uses structured output.
     return await provider.generate(system=PLANNER_SYSTEM_PROMPT, user=user)
 
@@ -528,6 +594,7 @@ async def decompose_plan(
     *,
     extraction: ObligationConcernExtraction | None = None,
     max_repairs: int = 1,
+    max_output_tokens: int | None = None,
 ) -> PlanningResult:
     """Build a TaskPlan with one bounded invalid-output repair at most."""
 
@@ -543,7 +610,12 @@ async def decompose_plan(
         understanding.normalized_request, planning_context, extraction
     )
     try:
-        result = await generate_task_plan(provider, user=prompt, extraction=extraction)
+        result = await generate_task_plan(
+            provider,
+            user=prompt,
+            extraction=extraction,
+            max_output_tokens=max_output_tokens,
+        )
         metrics.add_usage(result.usage)
     except Exception as error:
         return PlanningResult(
@@ -574,7 +646,12 @@ async def decompose_plan(
             extraction,
         )
         try:
-            repaired = await generate_task_plan(provider, user=repair_prompt, extraction=extraction)
+            repaired = await generate_task_plan(
+                provider,
+                user=repair_prompt,
+                extraction=extraction,
+                max_output_tokens=max_output_tokens,
+            )
             metrics.add_usage(repaired.usage)
             plan = parse_task_plan_output(
                 repaired.text, understanding.normalized_request, extraction

@@ -306,15 +306,33 @@ async def chat(body: ChatRequest, request: Request):
     try:
         user = current_user(request)
         runtime_config = RuntimeConfig.from_env()
-        if body.condition is not None:
-            condition = body.condition.upper()
-        elif body.product_mode:
+        if body.product_mode:
+            if body.condition is not None or body.provider is not None:
+                raise HTTPException(
+                    400,
+                    "RESEARCH_CONTROLS_NOT_AVAILABLE_IN_PRODUCT_MODE",
+                )
+            configured_provider = runtime_config.provider
+            test_mode = os.getenv("APP_ENV", "development").strip().lower() == "test"
+            if configured_provider == "fake" and test_mode:
+                provider_name = configured_provider
+            elif configured_provider == "ollama":
+                provider_name = configured_provider
+            else:
+                raise HTTPException(
+                    503,
+                    "PRODUCT_PROVIDER_NOT_CONFIGURED: set PROVIDER=ollama",
+                )
             configured_product_condition = os.getenv("PRODUCT_CONDITION", "").strip().upper()
             condition = configured_product_condition or (
                 "C" if runtime_config.implementation_profile in {"m1", "m2", "dev"} else "A"
             )
+        elif body.condition is not None:
+            condition = body.condition.upper()
+            provider_name = body.provider
         else:
             condition = "A"
+            provider_name = body.provider
         runtime_config.assert_condition(condition)
         conversations = owner_conversation_store(user)
         if body.conversation_id:
@@ -332,7 +350,7 @@ async def chat(body: ChatRequest, request: Request):
         run = await owner_pipeline(user, conversation_id).run(
             body.message.strip(),
             condition,
-            body.provider,
+            provider_name,
             source_ids=selected_source_ids,
             conversation_context=conversation_context,
             conversation_id=conversation_id,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 
 
 _INTENT_RESPONSES = {
@@ -35,6 +36,23 @@ _RESPONSES = {
     ),
 }
 
+_SIMPLE_QUESTION_STARTS = (
+    "what ", "which ", "who ", "where ", "when ", "why ", "how ",
+    "does ", "do ", "is ", "are ", "can ", "could ",
+)
+_COMPLEX_ACTION_TERMS = frozenset({
+    "review", "analyze", "analyse", "compare", "assess", "evaluate",
+    "design", "produce", "create", "build", "implement", "implementation", "plan",
+    "planning", "dependency", "dependencies", "risk", "risks", "concern",
+    "concerns", "obligation", "obligations", "audit", "identify", "propose",
+    "recommend",
+})
+_COMPLEX_ACTION_PHRASES = (
+    "ra soat", "phan tich", "so sanh", "danh gia", "thiet ke",
+    "lap ke hoach", "phu thuoc", "rui ro", "quan ngai", "nghia vu",
+    "xay dung", "de xuat", "xac dinh", "trien khai",
+)
+
 
 def _normalize_intent_text(value: str) -> str:
     folded = unicodedata.normalize("NFKD", value.casefold().replace("đ", "d"))
@@ -50,3 +68,26 @@ def product_help_response(message: str) -> tuple[str, str] | None:
         if normalized in phrases:
             return intent, _RESPONSES[intent]
     return None
+
+
+def is_simple_project_question(message: str, domains: Iterable[str]) -> bool:
+    """Conservatively recognize a single factual question for grounded RAG.
+
+    Routing requires a question form, at most one detected project domain, and
+    no multi-step analysis/planning language. No single keyword or message
+    length threshold selects the path.
+    """
+
+    normalized = _normalize_intent_text(message)
+    if not normalized:
+        return False
+    question_form = message.rstrip().endswith("?") or normalized.startswith(
+        _SIMPLE_QUESTION_STARTS
+    )
+    if not question_form or len(set(domains)) > 1:
+        return False
+    if _COMPLEX_ACTION_TERMS.intersection(normalized.split()) or any(
+        phrase in normalized for phrase in _COMPLEX_ACTION_PHRASES
+    ):
+        return False
+    return True

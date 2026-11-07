@@ -79,6 +79,36 @@ def test_ollama_non_planning_call_keeps_unstructured_payload(monkeypatch):
     assert payload["options"] == {"temperature": 0.1, "num_predict": 700}
 
 
+def test_ollama_structured_planning_budget_is_per_call(monkeypatch):
+    monkeypatch.setattr("app.providers.ollama.httpx.AsyncClient", _FakeClient)
+    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "700")
+    provider = OllamaProvider(model="qwen3:4b")
+    schema = {"type": "object", "properties": {"tasks": {"type": "array"}}}
+
+    asyncio.run(provider.generate_structured(
+        system="TASK_PLAN_BUILDER",
+        user="Return a task plan.",
+        response_schema=schema,
+        max_output_tokens=900,
+    ))
+
+    assert provider.max_output_tokens == 700
+    assert _FakeClient.last_json["format"] == schema
+    assert _FakeClient.last_json["options"]["num_predict"] == 900
+
+
+def test_task_plan_config_is_independent_of_global_output_budget(monkeypatch):
+    from app.core.config import RuntimeConfig
+
+    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "1400")
+    monkeypatch.delenv("TASK_PLAN_MAX_OUTPUT_TOKENS", raising=False)
+
+    config = RuntimeConfig.from_env()
+
+    assert config.max_output_tokens == 1400
+    assert config.task_plan_max_output_tokens == 700
+
+
 @pytest.mark.parametrize("marker", ["VANILLA_RAG_ANSWERER", "WORKER"])
 def test_grounded_output_schema_allows_only_exact_supplied_locators(monkeypatch, marker):
     monkeypatch.setattr("app.providers.ollama.httpx.AsyncClient", _FakeClient)

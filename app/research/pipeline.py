@@ -1,5 +1,4 @@
 from __future__ import annotations
-import json
 import re
 import time
 import uuid
@@ -15,7 +14,7 @@ from app.research.conversation_context import ConversationContext
 from app.research.decomposer import (
     TASK_PLAN_PROMPT_VERSION,
     _safe_warning,
-    build_task_plan_repair_prompt,
+    build_semantic_task_plan_repair_prompt,
     decompose_plan,
     generate_task_plan,
     parse_task_plan_output,
@@ -23,9 +22,11 @@ from app.research.decomposer import (
 )
 from app.research.normalizer import normalize_tasks
 from app.research.obligation_concern_extraction import extract_obligations_and_concerns
-from app.research.product_intents import product_help_response
+from app.research.product_intents import (
+    is_simple_project_question,
+    product_help_response,
+)
 from app.research.plan_verification import (
-    repair_preservation_contract,
     decide_repair,
     validate_repaired_plan,
     verify_task_plan,
@@ -34,11 +35,14 @@ from app.research.planning_retrieval import PlanningRetriever, PLANNING_SCORER_V
 from app.research.worker import execute_task
 from app.research.synthesizer import synthesize
 from app.research.vanilla import answer_vanilla
-from app.retrieval.text import retrieve, apply_token_budget, estimate_tokens
+from app.retrieval.text import retrieve, apply_token_budget, estimate_tokens, terms
 from app.storage.source_store import SourceStore
 from app.storage.run_store import RunStore
 
 CONDITIONS = {"A", "B", "C", "C-P", "C-N", "C-O"}
+_LEXICAL_FALLBACK_FILLERS = frozenset(
+    {"what", "which", "who", "where", "when", "why", "how", "doe", "do", "did", "use", "used", "dùng", "gì"}
+)
 
 class ResearchPipeline:
     def __init__(
@@ -62,6 +66,7 @@ class ResearchPipeline:
         top_k: int,
         min_score: float,
         source_ids: list[str] | None,
+        fallback_trace: dict | None = None,
     ) -> list[SourceChunk]:
         if self.candidate_index is None:
             return retrieve(query, chunks, top_k=top_k, min_score=min_score)
@@ -79,7 +84,25 @@ class ResearchPipeline:
             if chunk is None or match.score < min_score:
                 continue
             candidates.append(SourceChunk(**{**chunk.__dict__, "score": match.score}))
-        return candidates
+        if candidates:
+            return candidates
+
+        # The index is derived and can miss paraphrases. Fall back only over the
+        # already owner-scoped canonical chunks supplied by the source store.
+        # Keep the same top-k and score gate; normalize only generic query fillers.
+        lexical_query = " ".join(
+            sorted(terms(query) - _LEXICAL_FALLBACK_FILLERS)
+        ) or query
+        fallback = retrieve(
+            lexical_query, chunks, top_k=top_k, min_score=min_score
+        )
+        if fallback_trace is not None:
+            fallback_trace.update(
+                backend="lexical",
+                reason="no_vector_candidate_met_min_score",
+                candidate_count=len(fallback),
+            )
+        return fallback
 
     async def run(
         self,
@@ -123,6 +146,7 @@ class ResearchPipeline:
             "planning_top_k": cfg.planning_top_k,
             "max_context_tokens": cfg.max_context_tokens,
             "max_output_tokens": cfg.max_output_tokens,
+            "task_plan_max_output_tokens": cfg.task_plan_max_output_tokens,
             "max_run_tokens": cfg.max_run_tokens,
             "retry_limit": cfg.retry_limit,
             "retrieval_min_score": cfg.retrieval_min_score,
@@ -210,15 +234,41 @@ class ResearchPipeline:
                 event("run_finished", status="COMPLETE", lifecycle_status="COMPLETED")
                 return finalize("COMPLETE", answer, [task], [result])
 
+            understanding = understand_request(query) if product_mode else None
+            simple_product_request = bool(
+                product_mode
+                and condition != "A"
+                and understanding is not None
+                and is_simple_project_question(query, understanding.domains)
+            )
+            if product_mode and condition != "A":
+                route = (
+                    "SIMPLE_PROJECT_QUESTION"
+                    if simple_product_request
+                    else "COMPLEX_PROJECT_REQUEST"
+                )
+                effective["request_route"] = route
+                event(
+                    "product_request_routing",
+                    classification=route,
+                    path=("simple_grounded_rag" if simple_product_request else "s3_planning"),
+                    planner_required=not simple_product_request,
+                    condition=condition,
+                    detected_domains=list(understanding.domains),
+                )
+                event("request_understanding", **understanding.to_dict())
+
             all_chunks = self.source_store.chunks(source_ids)
-            if condition == "A":
+            if condition == "A" or simple_product_request:
                 r0 = time.perf_counter()
+                retrieval_trace: dict = {}
                 candidates = self._retrieve_candidates(
                     _retrieval_query_with_conversation_context(query, conversation_context),
                     all_chunks,
                     top_k=cfg.task_top_k,
                     min_score=cfg.retrieval_min_score,
                     source_ids=source_ids,
+                    fallback_trace=retrieval_trace,
                 )
                 metrics.retrieval_latency_ms += int((time.perf_counter() - r0) * 1000)
                 metrics.retrieved_chunks += len(candidates)
@@ -230,6 +280,7 @@ class ResearchPipeline:
                 event(
                     "vanilla_retrieval",
                     retrieval_backend=self.retrieval_backend,
+                    retrieval_fallback=retrieval_trace or None,
                     candidates=[c.chunk_id for c in candidates],
                     selected=[c.chunk_id for c in selected],
                     dropped=budget_dropped,
@@ -244,8 +295,9 @@ class ResearchPipeline:
                 planning_request = _planning_request_with_conversation_context(
                     query, conversation_context
                 )
-                understanding = understand_request(query)
-                event("request_understanding", **understanding.to_dict())
+                if understanding is None:
+                    understanding = understand_request(query)
+                    event("request_understanding", **understanding.to_dict())
                 extraction_started = time.perf_counter()
                 try:
                     extraction = await extract_obligations_and_concerns(
@@ -315,6 +367,7 @@ class ResearchPipeline:
                     metrics,
                     extraction=extraction,
                     max_repairs=1,
+                    max_output_tokens=cfg.task_plan_max_output_tokens,
                 )
                 metrics.generation_latency_ms += int((time.perf_counter() - g0) * 1000)
                 plan = planning_result.plan
@@ -371,35 +424,13 @@ class ResearchPipeline:
                 )
 
                 if repair_decision.action == "REPAIR":
-                    previous_output = json.dumps(
-                        {
-                            "tasks": [
-                                {
-                                    "task_id": task.task_id,
-                                    "goal": task.goal,
-                                    "domain": task.domain,
-                                    "depends_on": task.depends_on,
-                                    "evidence_needs": task.evidence_needs,
-                                    "covers_obligations": task.covers_obligations,
-                                    "covers_concerns": task.covers_concerns,
-                                }
-                                for task in plan.tasks
-                            ]
-                        },
-                        ensure_ascii=False,
-                    )
-                    repair_error = "; ".join(verification.errors)
-                    repair_prompt = build_task_plan_repair_prompt(
-                        plan.request,
-                        previous_output,
-                        repair_error,
-                        planning_context,
-                        extraction,
+                    repair_prompt = build_semantic_task_plan_repair_prompt(
+                        plan,
+                        verification.errors,
                         missing_concern_ids=tuple(dict.fromkeys(
                             (*verification.missing_concerns, *verification.misrouted_concerns)
                         )),
                         missing_obligation_ids=verification.missing_required_obligations,
-                        preservation=repair_preservation_contract(plan, verification),
                     )
                     repaired_plan = None
                     repaired_verification = None
@@ -407,7 +438,12 @@ class ResearchPipeline:
                     repair_error_message = None
                     repair_started = time.perf_counter()
                     try:
-                        repaired_output = await generate_task_plan(provider, user=repair_prompt, extraction=extraction)
+                        repaired_output = await generate_task_plan(
+                            provider,
+                            user=repair_prompt,
+                            extraction=extraction,
+                            max_output_tokens=cfg.task_plan_max_output_tokens,
+                        )
                         metrics.add_usage(repaired_output.usage)
                         repaired_plan = parse_task_plan_output(
                             repaired_output.text,
@@ -528,12 +564,14 @@ class ResearchPipeline:
                     dependency_context = " ".join(completed[d].answer for d in task.depends_on if d in completed)
                     retrieval_query = f"{task.goal} {' '.join(task.evidence_needs)} {dependency_context}".strip()
                     r0 = time.perf_counter()
+                    retrieval_trace: dict = {}
                     candidates = self._retrieve_candidates(
                         retrieval_query,
                         all_chunks,
                         top_k=cfg.task_top_k,
                         min_score=cfg.retrieval_min_score,
                         source_ids=source_ids,
+                        fallback_trace=retrieval_trace,
                     )
                     metrics.retrieval_latency_ms += int((time.perf_counter() - r0) * 1000)
                     metrics.retrieved_chunks += len(candidates)
@@ -551,6 +589,7 @@ class ResearchPipeline:
                         "task_retrieval",
                         task_id=task.task_id,
                         retrieval_backend=self.retrieval_backend,
+                        retrieval_fallback=retrieval_trace or None,
                         candidates=[c.chunk_id for c in candidates],
                         selected=[c.chunk_id for c in selected],
                         dropped=dropped,
@@ -617,7 +656,10 @@ def _planning_request_with_conversation_context(
 ) -> str:
     """Use bounded history only for query disambiguation, never as evidence."""
 
-    if not conversation_context.text:
+    if (
+        not conversation_context.text
+        or _retrieval_query_with_conversation_context(query, conversation_context) == query
+    ):
         return query
     return (
         "CURRENT USER REQUEST:\n"

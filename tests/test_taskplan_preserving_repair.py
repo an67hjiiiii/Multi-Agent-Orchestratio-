@@ -76,12 +76,17 @@ class Provider:
 def test_required_ids_schema_and_no_text_fallback():
     extracted = requirements()
     prompt = build_task_plan_prompt(REQUEST, extraction=extracted)
-    data = json.loads(prompt.split("REQUIREMENTS JSON:\n")[1].split("\n\nPLANNING EVIDENCE")[0])
-    assert data["required_obligation_ids"] == [item.obligation_id for item in extracted.obligations]
-    assert data["required_concern_ids"] == [item.concern_id for item in extracted.concerns]
+    obligation_ids = [item.obligation_id for item in extracted.obligations]
+    concern_ids = [item.concern_id for item in extracted.concerns]
+    assert "REQUIREMENTS JSON" not in prompt
+    assert "IDs in both coverage arrays must come from those sections" in prompt
+    for item in extracted.obligations:
+        assert f"{item.obligation_id}: {item.description} (required={item.required})" in prompt
+    for item in extracted.concerns:
+        assert f"{item.concern_id}: {item.description} (domain={item.domain})" in prompt
     fields = task_plan_response_schema(extracted)["properties"]["tasks"]["items"]["properties"]
-    assert fields["covers_obligations"]["items"]["enum"] == data["required_obligation_ids"]
-    assert fields["covers_concerns"]["items"]["enum"] == data["required_concern_ids"]
+    assert fields["covers_obligations"]["items"]["enum"] == obligation_ids
+    assert fields["covers_concerns"]["items"]["enum"] == concern_ids
     assert "general" not in fields["domain"]["enum"]
     payload = repaired_payload()
     for task in payload["tasks"]:
@@ -89,8 +94,8 @@ def test_required_ids_schema_and_no_text_fallback():
         del task["covers_concerns"]
     report = verify_task_plan(parse_task_plan_output(payload, REQUEST, extracted))
     assert not report.valid
-    assert set(report.missing_required_obligations) == set(data["required_obligation_ids"])
-    assert set(report.missing_concerns) == set(data["required_concern_ids"])
+    assert set(report.missing_required_obligations) == set(obligation_ids)
+    assert set(report.missing_concerns) == set(concern_ids)
 
 
 @pytest.mark.parametrize("drop_valid_coverage", [False, True])
@@ -114,7 +119,14 @@ def test_repair_preserves_good_coverage_or_no_handoff(tmp_path, monkeypatch, dro
     assert len(provider.calls) == 2
     assert provider.calls[0][1] == provider.calls[1][1] == task_plan_response_schema(requirements())
     prompt = provider.calls[1][0]
-    assert "PRESERVATION JSON:" in prompt
+    assert "CURRENT TASK PLAN:" in prompt
+    assert "PRESERVATION JSON:" not in prompt
+    current_plan = json.loads(
+        prompt.split("CURRENT TASK PLAN:\n", 1)[1].split(
+            "\n\nVERIFIER DIAGNOSTICS:", 1
+        )[0]
+    )
+    assert current_plan == initial_payload()
     assert "missing required obligation coverage: ordering, grounding, completeness" in prompt
     assert "task storage-review requires subject-specific evidence_needs" in prompt
     assert "task access-review requires subject-specific evidence_needs" in prompt

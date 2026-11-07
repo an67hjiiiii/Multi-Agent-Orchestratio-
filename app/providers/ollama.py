@@ -7,6 +7,7 @@ from app.providers.base import Provider
 
 class OllamaProvider(Provider):
     name = "ollama"
+    supports_per_call_output_tokens = True
 
     def __init__(self, model: str | None = None, base_url: str | None = None, timeout: float | None = None):
         self.model = model or os.getenv("LOCAL_LLM_MODEL", "qwen3:4b")
@@ -19,9 +20,19 @@ class OllamaProvider(Provider):
         return await self._generate(system=system, user=user)
 
     async def generate_structured(
-        self, *, system: str, user: str, response_schema: dict
+        self,
+        *,
+        system: str,
+        user: str,
+        response_schema: dict,
+        max_output_tokens: int | None = None,
     ) -> ProviderResult:
-        return await self._generate(system=system, user=user, response_schema=response_schema)
+        return await self._generate(
+            system=system,
+            user=user,
+            response_schema=response_schema,
+            max_output_tokens=max_output_tokens,
+        )
 
     async def generate_grounded(
         self, *, system: str, user: str, evidence_ids: list[str]
@@ -43,7 +54,19 @@ class OllamaProvider(Provider):
         }
         return await self._generate(system=system, user=user, response_schema=schema)
 
-    async def _generate(self, *, system: str, user: str, response_schema: dict | None = None) -> ProviderResult:
+    async def _generate(
+        self,
+        *,
+        system: str,
+        user: str,
+        response_schema: dict | None = None,
+        max_output_tokens: int | None = None,
+    ) -> ProviderResult:
+        output_limit = (
+            self.max_output_tokens
+            if max_output_tokens is None
+            else max(64, int(max_output_tokens))
+        )
         payload = {
             "model": self.model,
             "stream": False,
@@ -57,7 +80,7 @@ class OllamaProvider(Provider):
             ],
             "options": {
                 "temperature": self.temperature,
-                "num_predict": self.max_output_tokens,
+                "num_predict": output_limit,
             },
         }
         marker = system.upper()

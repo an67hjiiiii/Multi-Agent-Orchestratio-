@@ -40,7 +40,7 @@ export function ChatComposer({ researchMode, isRunning, isImporting, onSubmit, o
           ref={fileRef}
           className="visually-hidden"
           type="file"
-          accept=".txt,.md,.markdown,.pdf,.py,.js,.ts,.tsx,.json,.yaml,.yml,.csv"
+          accept=".txt,.md,.markdown,.pdf"
           onChange={(event) => {
             const file = event.target.files?.[0];
             if (file) void onImport(file);

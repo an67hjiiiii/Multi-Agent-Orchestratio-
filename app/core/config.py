@@ -29,6 +29,7 @@ class RuntimeConfig:
     max_run_tokens: int
     retry_limit: int
     retrieval_min_score: float
+    task_plan_max_output_tokens: int = 700
 
     @classmethod
     def from_env(cls) -> "RuntimeConfig":
@@ -46,6 +47,10 @@ class RuntimeConfig:
             max_run_tokens=max(512, int(os.getenv("MAX_RUN_TOKENS", "12000"))),
             retry_limit=max(0, int(os.getenv("RETRY_LIMIT", "1"))),
             retrieval_min_score=max(0.0, float(os.getenv("MIN_RETRIEVAL_SCORE", "0.18"))),
+            task_plan_max_output_tokens=max(
+                64,
+                int(os.getenv("TASK_PLAN_MAX_OUTPUT_TOKENS", "700")),
+            ),
         )
 
     def allowed_conditions(self) -> list[str]:

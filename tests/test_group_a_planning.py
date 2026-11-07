@@ -14,6 +14,7 @@ from app.core.types import (
 from app.research.decomposer import (
     DecompositionResult,
     PlanningResult,
+    TASK_PLAN_SCHEMA,
     build_task_plan_prompt,
     decompose_plan,
     detect_domains,
@@ -74,6 +75,18 @@ def test_task_plan_parser_preserves_obligations_concerns_and_dependencies():
     assert plan.concerns == extraction.concerns
     assert [task.task_id for task in plan.tasks] == ["T1", "T2"]
     assert plan.tasks[1].depends_on == ["T1"]
+    assert plan.tasks[0].evidence_needs == ["authentication"]
+
+
+@pytest.mark.parametrize("raw", [
+    "Plan: " + _valid_plan(),
+    _valid_plan() + _valid_plan(),
+    "```json\n" + _valid_plan() + "\n```",
+    '{"tasks":[',
+])
+def test_task_plan_parser_rejects_prose_multiple_objects_and_truncated_json(raw):
+    with pytest.raises(ValueError):
+        parse_task_plan_output(raw)
 
 
 @pytest.mark.parametrize(
@@ -179,6 +192,23 @@ def test_task_plan_prompt_keeps_group_a_inputs_and_excludes_later_stages():
     assert "Plan Verification" not in prompt
     assert "worker" in prompt
     assert "dispatch" in prompt
+    assert TASK_PLAN_SCHEMA not in prompt
+    assert "Schema:" not in prompt
+    assert "REQUIREMENTS JSON" not in prompt
+    assert "required=true" in prompt
+    assert "domain=api_architecture" in prompt
+    assert "covers_obligations" in prompt
+    assert "covers_concerns" in prompt
+
+
+def test_task_plan_prompt_requests_compact_fields_without_dropping_constraints():
+    prompt = build_task_plan_prompt(
+        "Review authentication, preserve the dependency order, and retrieve evidence."
+    )
+
+    assert "Keep goal wording concise" in prompt
+    assert "short, subject-specific search phrases" in prompt
+    assert "retaining all required subjects and constraints" in prompt
 
 
 def test_decompose_plan_performs_at_most_one_bounded_repair_and_tracks_usage():
@@ -227,3 +257,38 @@ def test_decompose_plan_handles_provider_failure_without_retry_or_raw_secret():
     assert result.repair_attempted is False
     assert provider.calls == 1
     assert "do-not-leak" not in result.warnings[0]
+
+
+def test_task_plan_output_budget_is_applied_to_initial_and_repair_calls():
+    class StructuredRepairingProvider:
+        supports_per_call_output_tokens = True
+
+        def __init__(self):
+            self.calls = []
+
+        async def generate_structured(
+            self, *, system, user, response_schema, max_output_tokens=None
+        ):
+            self.calls.append({
+                "system": system,
+                "user": user,
+                "schema": response_schema,
+                "max_output_tokens": max_output_tokens,
+            })
+            raw = "not json" if len(self.calls) == 1 else _valid_plan()
+            return ProviderResult(raw, Usage(input_tokens=1, output_tokens=1))
+
+    provider = StructuredRepairingProvider()
+    result = asyncio.run(
+        decompose_plan(
+            provider,
+            "Review authentication then the API boundary.",
+            max_output_tokens=900,
+        )
+    )
+
+    assert result.status == "COMPLETE"
+    assert result.repair_attempted is True
+    assert len(provider.calls) == 2
+    assert [call["max_output_tokens"] for call in provider.calls] == [900, 900]
+    assert all(call["schema"]["properties"]["tasks"] for call in provider.calls)

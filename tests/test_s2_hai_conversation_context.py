@@ -2,37 +2,234 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app import main as main_module
 from app.auth.store import AuthStore
 from app.main import app
+from app.providers.fake import FakeProvider
+from app.research import pipeline as pipeline_module
 from app.research.conversation_context import build_conversation_context
 from app.research.pipeline import ResearchPipeline
-from app.research.pipeline import _retrieval_query_with_conversation_context
+from app.research.pipeline import (
+    _planning_request_with_conversation_context,
+    _retrieval_query_with_conversation_context,
+)
 from app.storage.conversation_store import ConversationStore
 from app.storage.run_store import RunStore
 from app.storage.source_store import SourceStore
+from app.storage.vector_store import VectorMatch
 
 
-def test_new_question_does_not_retrieve_previous_database_answer(tmp_path, monkeypatch):
+def test_q1_then_same_conversation_q2_uses_current_framework_question(tmp_path, monkeypatch):
     monkeypatch.setenv("IMPLEMENTATION_PROFILE", "m0")
     monkeypatch.setenv("TASK_TOP_K", "1")
     sources = SourceStore(str(tmp_path / "sources"))
     database = sources.import_text("database.md", "PostgreSQL database is authoritative for product business state.")
     architecture = sources.import_text("architecture.md", "FastAPI is the framework used for the backend.")
+    pipeline = ResearchPipeline(sources, RunStore(str(tmp_path / "runs")))
+    q1 = asyncio.run(
+        pipeline.run(
+            "What database is authoritative for product business state?",
+            "A", "fake", conversation_id="conv_shared",
+        )
+    )
     history = build_conversation_context({"messages": [
-        {"message_id": "q1", "role": "USER", "content": "What database is authoritative for product business state?"},
-        {"message_id": "a1", "role": "ASSISTANT", "content": "PostgreSQL database is authoritative for product business state."},
+        {"message_id": "q1", "role": "USER", "content": q1["query"]},
+        {"message_id": "a1", "role": "ASSISTANT", "content": q1["answer"]},
     ]})
     query = "What framework is used for the backend?"
-    pipeline = ResearchPipeline(sources, RunStore(str(tmp_path / "runs")))
-    run = asyncio.run(pipeline.run(query, "A", "fake", conversation_context=history))
-    retrieved = next(e for e in run["events"] if e["stage"] == "vanilla_retrieval")
-    assert retrieved["selected"] == [sources.chunks([architecture["source_id"]])[0].chunk_id]
+    same_conversation_q2 = asyncio.run(
+        pipeline.run(
+            query, "A", "fake", conversation_id="conv_shared",
+            conversation_context=history,
+        )
+    )
+    fresh_q2 = asyncio.run(pipeline.run(query, "A", "fake", conversation_id="conv_fresh"))
+    q1_retrieval = next(e for e in q1["events"] if e["stage"] == "vanilla_retrieval")
+    same_retrieval = next(e for e in same_conversation_q2["events"] if e["stage"] == "vanilla_retrieval")
+    fresh_retrieval = next(e for e in fresh_q2["events"] if e["stage"] == "vanilla_retrieval")
+    database_chunk = sources.chunks([database["source_id"]])[0].chunk_id
+    architecture_chunk = sources.chunks([architecture["source_id"]])[0].chunk_id
+    assert q1_retrieval["selected"] == [database_chunk]
+    assert same_retrieval["selected"] == [architecture_chunk]
+    assert fresh_retrieval["selected"] == [architecture_chunk]
+    assert same_conversation_q2["conversation_id"] == q1["conversation_id"] == "conv_shared"
+    assert same_conversation_q2["run_id"] != q1["run_id"]
+    assert database_chunk not in same_retrieval["selected"]
     assert history.message_ids == ("q1", "a1")
-    assert run["conversation_context"]["message_count"] == 2
+    assert same_conversation_q2["conversation_context"]["message_count"] == 2
     assert _retrieval_query_with_conversation_context(query, history) == query
+
+
+def test_product_simple_q1_q2_and_paraphrases_bypass_planner(tmp_path, monkeypatch):
+    monkeypatch.setenv("IMPLEMENTATION_PROFILE", "m1")
+    monkeypatch.setenv("TASK_TOP_K", "1")
+    sources = SourceStore(str(tmp_path / "sources"))
+    database = sources.import_text(
+        "database.md",
+        "PostgreSQL is authoritative for product business state.",
+    )
+    architecture = sources.import_text(
+        "architecture.md",
+        "FastAPI is the backend framework that powers the CAP1_AI API.",
+    )
+    provider = FakeProvider()
+    provider.system_calls = []
+    original_generate = provider.generate
+
+    async def record_generate(*, system, user):
+        provider.system_calls.append(system)
+        return await original_generate(system=system, user=user)
+
+    provider.generate = record_generate
+    monkeypatch.setattr(pipeline_module, "get_provider", lambda *_args: provider)
+    pipeline = ResearchPipeline(sources, RunStore(str(tmp_path / "runs")))
+
+    q1 = asyncio.run(pipeline.run(
+        "What database is authoritative for product business state?",
+        "C", "fake", product_mode=True, conversation_id="conv_simple",
+    ))
+    history = build_conversation_context({"messages": [
+        {"message_id": "q1", "role": "USER", "content": q1["query"]},
+        {"message_id": "a1", "role": "ASSISTANT", "content": q1["answer"]},
+    ]})
+    same_q2 = asyncio.run(pipeline.run(
+        "What framework is used for the backend?",
+        "C", "fake", product_mode=True, conversation_id="conv_simple",
+        conversation_context=history,
+    ))
+    fresh_q2 = asyncio.run(pipeline.run(
+        "Which framework powers the API?",
+        "C", "fake", product_mode=True, conversation_id="conv_fresh",
+    ))
+    vietnamese_q2 = asyncio.run(pipeline.run(
+        "Hệ thống backend dùng framework gì?",
+        "C", "fake", product_mode=True, conversation_id="conv_vietnamese",
+    ))
+
+    database_chunk = sources.chunks([database["source_id"]])[0].chunk_id
+    architecture_chunk = sources.chunks([architecture["source_id"]])[0].chunk_id
+
+    def retrieval(run):
+        return next(event for event in run["events"] if event["stage"] == "vanilla_retrieval")
+
+    for run in (q1, same_q2, fresh_q2, vietnamese_q2):
+        route = next(event for event in run["events"] if event["stage"] == "product_request_routing")
+        assert route["classification"] == "SIMPLE_PROJECT_QUESTION"
+        assert route["path"] == "simple_grounded_rag"
+        assert not any(event["stage"] in {
+            "obligation_concern_extraction", "planning_retrieval",
+            "planning_generation", "plan_verification", "validated_plan_handoff",
+        } for event in run["events"])
+
+    assert retrieval(q1)["selected"] == [database_chunk]
+    assert retrieval(same_q2)["selected"] == [architecture_chunk]
+    assert retrieval(fresh_q2)["selected"] == [architecture_chunk]
+    assert retrieval(vietnamese_q2)["selected"] == [architecture_chunk]
+    assert same_q2["conversation_id"] == q1["conversation_id"] == "conv_simple"
+    assert same_q2["run_id"] != q1["run_id"]
+    assert database_chunk not in retrieval(same_q2)["selected"]
+    assert q1["task_results"][0]["citations"] == [database_chunk]
+    for run in (same_q2, fresh_q2, vietnamese_q2):
+        assert run["task_results"][0]["citations"] == [architecture_chunk]
+    assert all("VANILLA_RAG_ANSWERER" in system for system in provider.system_calls)
+    assert not any("TASK_PLAN_BUILDER" in system for system in provider.system_calls)
+    assert not any("OBLIGATION_CONCERN_EXTRACTOR" in system for system in provider.system_calls)
+
+
+def test_complex_product_request_still_invokes_s3_planner(tmp_path, monkeypatch):
+    from app.research.decomposer import PlanningResult
+
+    monkeypatch.setenv("IMPLEMENTATION_PROFILE", "m1")
+    request = (
+        "Review the architecture, database and security design, identify risks "
+        "and produce a dependency-aware implementation plan."
+    )
+    called = []
+
+    async def planning_spy(provider, current_request, planning_context="", metrics=None, **kwargs):
+        called.append((current_request, kwargs))
+        return PlanningResult(request=current_request, status="FAILED", warnings=["test seam"])
+
+    monkeypatch.setattr(pipeline_module, "decompose_plan", planning_spy)
+    pipeline = ResearchPipeline(
+        SourceStore(str(tmp_path / "sources")),
+        RunStore(str(tmp_path / "runs")),
+    )
+    run = asyncio.run(pipeline.run(
+        request, "C", "fake", product_mode=True,
+    ))
+
+    route = next(event for event in run["events"] if event["stage"] == "product_request_routing")
+    assert route["classification"] == "COMPLEX_PROJECT_REQUEST"
+    assert route["path"] == "s3_planning"
+    assert route["planner_required"] is True
+    assert called and called[0][0] == request
+    assert any(event["stage"] == "planning_retrieval" for event in run["events"])
+
+
+def test_planner_uses_history_only_for_referential_current_requests():
+    history = build_conversation_context({"messages": [
+        {"message_id": "q1", "role": "USER", "content": "What database is authoritative?"},
+        {"message_id": "a1", "role": "ASSISTANT", "content": "PostgreSQL is authoritative."},
+    ]})
+
+    standalone = "What framework is used for the backend?"
+    follow_up = "What are its constraints?"
+
+    assert _planning_request_with_conversation_context(standalone, history) == standalone
+    contextual = _planning_request_with_conversation_context(follow_up, history)
+    assert "CURRENT USER REQUEST:\nWhat are its constraints?" in contextual
+    assert "RECENT CONVERSATION CONTEXT" in contextual
+    assert "What database is authoritative?" in contextual
+
+
+@pytest.mark.parametrize("query", [
+    "What framework is used for the backend?",
+    "Which backend framework does this project use?",
+    "Project backend dùng framework gì?",
+])
+def test_weak_vector_match_uses_owner_scoped_lexical_fallback(tmp_path, query):
+    sources = SourceStore(str(tmp_path / "sources"))
+    architecture = sources.import_text(
+        "architecture.md",
+        "The CAP1_AI backend is implemented with FastAPI. Product API routes are under /api.",
+    )
+    source_id = architecture["source_id"]
+    chunk = sources.chunks([source_id])[0]
+
+    class WeakVectorIndex:
+        def __init__(self):
+            self.source_ids = None
+
+        def candidates(self, query, *, limit, source_ids):
+            self.source_ids = source_ids
+            return [VectorMatch(
+                id="architecture-point",
+                score=0.09,
+                payload={"chunk_id": chunk.chunk_id, "source_id": source_id},
+            )]
+
+    index = WeakVectorIndex()
+    pipeline = ResearchPipeline(
+        sources, RunStore(str(tmp_path / "runs")),
+        candidate_index=index, retrieval_backend="qdrant",
+    )
+    trace = {}
+    selected = pipeline._retrieve_candidates(
+        query, sources.chunks([source_id]), top_k=3, min_score=0.18,
+        source_ids=[source_id], fallback_trace=trace,
+    )
+
+    assert [item.chunk_id for item in selected] == [chunk.chunk_id]
+    assert index.source_ids == [source_id]
+    assert trace == {
+        "backend": "lexical",
+        "reason": "no_vector_candidate_met_min_score",
+        "candidate_count": 1,
+    }
 
 
 def test_referential_followup_uses_prior_user_intent_not_assistant_claims():

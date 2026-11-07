@@ -6,7 +6,8 @@ import pytest
 
 from app.core.types import Concern, Obligation, ObligationConcernExtraction, ProviderResult, Task, TaskPlan
 from app.research.decomposer import (
-    TASK_PLAN_RESPONSE_SCHEMA, build_task_plan_repair_prompt,
+    build_semantic_task_plan_repair_prompt,
+    build_task_plan_repair_prompt, task_plan_response_schema,
     decompose_plan, generate_task_plan, parse_task_plan_output,
 )
 from app.research.obligation_concern_extraction import parse_obligation_concern_output
@@ -208,15 +209,21 @@ def test_real_adapter_schema_is_shared_by_initial_parse_and_semantic_repair(monk
 
     async def run():
         provider = OllamaProvider(model="qwen3:4b")
-        result = await decompose_plan(provider, REQUEST)
+        result = await decompose_plan(provider, REQUEST, extraction=extraction())
         assert result.plan is not None and result.repair_attempted
-        await generate_task_plan(provider, user="Correct the missing process requirement.")
+        await generate_task_plan(
+            provider, user="Correct the missing process requirement.",
+            extraction=extraction(),
+        )
 
     asyncio.run(run())
     assert len(captured) == 3
     for payload in captured:
-        assert payload["format"] == TASK_PLAN_RESPONSE_SCHEMA
+        assert payload["format"] == task_plan_response_schema(extraction())
         assert payload["format"]["properties"]["tasks"]["items"]["properties"]["domain"]["enum"] == list(REGISTRY)
+        assert payload["format"]["properties"]["tasks"]["items"]["properties"]["covers_obligations"]["items"]["enum"] == [
+            item.obligation_id for item in extraction().obligations
+        ]
 
 
 def test_long_repair_feedback_preserves_exact_obligation_and_dependency_diagnostics():
@@ -226,14 +233,63 @@ def test_long_repair_feedback_preserves_exact_obligation_and_dependency_diagnost
     assert "O-KEEP: task.goal must retain Do not omit any identified requirement" in prompt
 
 
+def test_semantic_repair_prompt_contains_only_current_plan_diagnostics_and_needed_definitions():
+    plan = make_plan()
+    diagnostics = [
+        "missing required obligation coverage: O-KEEP",
+        "missing concern coverage: C-SEC",
+    ]
+
+    prompt = build_semantic_task_plan_repair_prompt(
+        plan,
+        diagnostics,
+        missing_obligation_ids=("O-KEEP",),
+        missing_concern_ids=("C-SEC",),
+    )
+
+    current_plan = json.loads(
+        prompt.split("CURRENT TASK PLAN:\n", 1)[1].split(
+            "\n\nVERIFIER DIAGNOSTICS:", 1
+        )[0]
+    )
+    assert current_plan == {
+        "tasks": [
+            {
+                "task_id": task.task_id,
+                "goal": task.goal,
+                "domain": task.domain,
+                "depends_on": task.depends_on,
+                "evidence_needs": task.evidence_needs,
+                "covers_obligations": task.covers_obligations,
+                "covers_concerns": task.covers_concerns,
+            }
+            for task in plan.tasks
+        ]
+    }
+    definition_block = prompt.split("REQUIRED DEFINITIONS:\n", 1)[1]
+    assert "O-KEEP (required=true): Do not omit any identified requirement" in definition_block
+    assert "C-SEC (domain=security): Security design" in definition_block
+    assert "O-API" not in definition_block
+    assert "C-API" not in definition_block
+    assert all(f"- {item}" in prompt for item in diagnostics)
+    assert "CURRENT REQUEST:" not in prompt
+    assert "PLANNING EVIDENCE" not in prompt
+    assert "OUTPUT PROTOCOL" not in prompt
+    assert "PRESERVATION JSON" not in prompt
+    assert len(prompt) < 4000
+
+
 class PlanningFixture:
     name = "deterministic-planning"
     model = "fixture"
+    supports_per_call_output_tokens = True
 
     def __init__(self, outputs):
         self.outputs = list(outputs)
         self.plan_calls = 0
         self.prompts = []
+        self.plan_schemas = []
+        self.output_budgets = []
 
     async def generate(self, *, system, user):
         if "OBLIGATION_CONCERN_EXTRACTOR" in system:
@@ -246,16 +302,30 @@ class PlanningFixture:
             return ProviderResult("No corpus evidence in isolated test.")
         raise AssertionError("Worker must not be invoked without evidence in planning-only fixture")
 
+    async def generate_structured(self, *, system, user, response_schema, max_output_tokens=None):
+        if "OBLIGATION_CONCERN_EXTRACTOR" in system:
+            return ProviderResult(json.dumps(extraction().to_dict()))
+        assert "TASK_PLAN_BUILDER" in system
+        self.plan_calls += 1
+        self.prompts.append(user)
+        self.plan_schemas.append(response_schema)
+        self.output_budgets.append(max_output_tokens)
+        return ProviderResult(json.dumps(self.outputs.pop(0)))
+
 
 @pytest.mark.parametrize("repair_succeeds", [True, False])
 def test_one_semantic_repair_revalidates_all_coverage_before_handoff(tmp_path, monkeypatch, repair_succeeds):
     monkeypatch.setenv("IMPLEMENTATION_PROFILE", "dev")
+    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "700")
+    monkeypatch.setenv("TASK_PLAN_MAX_OUTPUT_TOKENS", "900")
     invalid = task_payload()
     invalid["tasks"][0]["goal"] = "Review architecture design"
     provider = PlanningFixture([invalid, task_payload() if repair_succeeds else invalid])
     monkeypatch.setattr(pipeline_module, "get_provider", lambda *_: provider)
     run = asyncio.run(ResearchPipeline(SourceStore(str(tmp_path / "sources")), RunStore(str(tmp_path / "runs"))).run(REQUEST, "C", "fixture"))
     assert provider.plan_calls == 2
+    assert provider.output_budgets == [900, 900]
+    assert provider.plan_schemas == [task_plan_response_schema(extraction())] * 2
     repairs = [event for event in run["events"] if event["stage"] == "planning_repair"]
     assert len(repairs) == 1 and repairs[0]["attempt"] == 1
     assert "O-KEEP" in provider.prompts[-1]
