@@ -220,13 +220,13 @@ def test_missing_concern_repair_gets_canonical_domains_and_can_handoff(
     )
     assert initial_verification["missing_concerns"] == ["C1"]
     repair_prompt = provider.plan_prompts[1]
-    assert "- missing concern coverage: C1" in repair_prompt
+    assert "missing concern coverage: C1" in repair_prompt
     assert "C1 (domain=api_architecture): General concern about API request validation and error responses" in repair_prompt
     assert "CURRENT TASK PLAN:" in repair_prompt
     assert "evidence_needs" in repair_prompt
     assert "covers_obligations" in repair_prompt
     assert "covers_concerns" in repair_prompt
-    assert "Do not invent requirements" in repair_prompt
+    assert "invent nothing" in repair_prompt
     assert "PLANNING EVIDENCE" not in repair_prompt
     assert "EXPLICIT OBLIGATIONS" not in repair_prompt
     assert "REQUIRED DEFINITIONS:" in repair_prompt
@@ -335,7 +335,7 @@ def test_semantic_repair_receives_only_parser_supported_task_payload(
 
     repair_prompt = provider.plan_prompts[1]
     previous_output = repair_prompt.split("CURRENT TASK PLAN:\n", 1)[1].split(
-        "\n\nVERIFIER DIAGNOSTICS:", 1
+        "\nVERIFIER DIAGNOSTICS:", 1
     )[0]
     assert set(json.loads(previous_output)) == {"tasks"}
     assert result["status"] == "NO_EVIDENCE"

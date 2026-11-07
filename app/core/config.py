@@ -29,7 +29,7 @@ class RuntimeConfig:
     max_run_tokens: int
     retry_limit: int
     retrieval_min_score: float
-    task_plan_max_output_tokens: int = 700
+    task_plan_max_output_tokens: int = 900
 
     @classmethod
     def from_env(cls) -> "RuntimeConfig":
@@ -49,7 +49,7 @@ class RuntimeConfig:
             retrieval_min_score=max(0.0, float(os.getenv("MIN_RETRIEVAL_SCORE", "0.18"))),
             task_plan_max_output_tokens=max(
                 64,
-                int(os.getenv("TASK_PLAN_MAX_OUTPUT_TOKENS", "700")),
+                int(os.getenv("TASK_PLAN_MAX_OUTPUT_TOKENS", "900")),
             ),
         )
 

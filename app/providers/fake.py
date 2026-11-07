@@ -74,6 +74,15 @@ class FakeProvider(Provider):
 
     @staticmethod
     def _current_request(user: str) -> str:
+        input_marker = "INPUT JSON:\n"
+        start = user.find(input_marker)
+        if start >= 0:
+            try:
+                input_data = json.loads(user[start + len(input_marker):])
+            except (TypeError, ValueError):
+                input_data = None
+            if isinstance(input_data, dict) and isinstance(input_data.get("request"), str):
+                return input_data["request"].strip()
         marker = "CURRENT REQUEST:\n"
         start = user.find(marker)
         if start < 0:

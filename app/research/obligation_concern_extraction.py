@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -16,12 +17,14 @@ from app.core.types import (
 )
 
 
-EXTRACTION_PROMPT_VERSION = "extract-v4-explicit-preservation-constraints"
+EXTRACTION_PROMPT_VERSION = "extract-v6-fail-closed-domainless-completeness"
 EXTRACTION_SYSTEM_PROMPT = (
     "OBLIGATION_CONCERN_EXTRACTOR. Return exactly one JSON object containing "
     f"obligations and concerns. Contract={EXTRACTION_PROMPT_VERSION}. "
     "Extract independently checkable requirements, not a summary of the request. "
     "Separate technical subjects from process and output instructions; "
+    "an explicit completeness or no-omission constraint is a distinct required "
+    "domainless obligation, only when the request states it. "
     "do not invent requirements, return tasks, or add unsupported fields."
 )
 EXTRACTION_SCHEMA = (
@@ -34,9 +37,15 @@ EXTRACTION_RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
         "obligations": {
+            "description": (
+                "Explicit actions, outputs and process constraints. An explicit universal "
+                "completeness/no-omission constraint is a distinct domainless obligation with required=true; "
+                "never synthesize it when absent."
+            ),
             "type": "array",
             "items": {
                 "type": "object",
+                "description": "One explicit request-derived obligation; preserve required meaning.",
                 "properties": {
                     "obligation_id": {"type": "string", "minLength": 1},
                     "description": {"type": "string", "minLength": 1},
@@ -67,6 +76,49 @@ _ROOT_FIELDS = frozenset({"obligations", "concerns"})
 _OBLIGATION_FIELDS = frozenset({"obligation_id", "description", "required"})
 _CONCERN_FIELDS = frozenset({"concern_id", "description", "domain"})
 
+_COMPLETENESS_SUBJECT = re.compile(
+    r"\b(?:requirements?|obligations?|concerns?|constraints?|items?|criteria|findings?)\b",
+    re.IGNORECASE,
+)
+_COMPLETENESS_ACTION = re.compile(
+    r"\b(?:omit(?:ted|ting|s)?|drop(?:ped|ping|s)?|exclude(?:d|s|ing)?|"
+    r"leave\s+out|left\s+out|represent(?:ed|s|ing)?|preserve(?:d|s|ing)?|"
+    r"retain(?:ed|s|ing)?|cover(?:ed|s|ing)?|include(?:d|s|ing)?|"
+    r"account(?:ed\s+for)?|lose|lost|losing|satisf(?:y|ies|ied|ying)|address(?:ed|es|ing)?)\b",
+    re.IGNORECASE,
+)
+_UNIVERSAL_QUANTIFIER = re.compile(r"\b(?:all|every|each|any|no|required)\b", re.IGNORECASE)
+
+
+def _is_plan_wide_completeness_constraint(text: str) -> bool:
+    """Recognize universal preservation/coverage clauses without matching negatives generally."""
+
+    return bool(
+        _UNIVERSAL_QUANTIFIER.search(text)
+        and _COMPLETENESS_SUBJECT.search(text)
+        and _COMPLETENESS_ACTION.search(text)
+    )
+
+
+def _explicit_completeness_domains(request: str) -> set[str]:
+    """Return domains explicitly attached to a universal completeness clause."""
+
+    domains: set[str] = set()
+    clauses = re.split(r"(?<=[.!?;])\s+|[\r\n]+", request)
+    domain_subject = _COMPLETENESS_SUBJECT
+    for clause in clauses:
+        if not _is_plan_wide_completeness_constraint(clause):
+            continue
+        # A domain must qualify the set whose coverage is required. Merely
+        # mentioning a domain elsewhere in the request is not such a relation.
+        subjects = [match.start() for match in domain_subject.finditer(clause)]
+        if not subjects:
+            continue
+        subject_start = subjects[0]
+        scope = clause[max(0, subject_start - 45): min(len(clause), subject_start + 70)]
+        domains.update(detect_domains(scope))
+    return domains
+
 
 def build_extraction_prompt(request: str) -> str:
     """Build the bounded request-understanding prompt for this extraction step."""
@@ -83,55 +135,11 @@ def build_extraction_prompt(request: str) -> str:
         "OUTPUT PROTOCOL:\n"
         f"Schema: {EXTRACTION_SCHEMA}\n\n"
         "Rules:\n"
-        "- Derive both arrays only from the current request.\n"
-        "- Preserve each independently checkable requested action or output as a "
-        "distinct obligation with its full technical subject. A coordinated list "
-        "of independent review subjects is not one summary obligation.\n"
-        "- Technical concerns describe the actual subjects/risks to examine, "
-        "with canonical domains where applicable. Domain hints identify scope, "
-        "not additional requirements. Do not invent subjects, ownership rules, "
-        "risks or technical details merely because a domain is mentioned.\n"
-        "- An instruction to identify obligations and concerns is not a technical "
-        "concern. Do not emit meta-concerns about identifying concerns.\n"
-        "- Keep explicitly requested dependency reasoning, supporting evidence, "
-        "validation and completeness as separate domainless obligations when "
-        "they are independently checkable process/output requirements. Do not "
-        "assign them a made-up technical concern domain or omit them.\n"
+        "- Derive both arrays only from this request. O = an independently checkable requested action, output or process requirement; C = a technical subject/risk with a subject-supported canonical domain. Keep independent subjects separate. Domain hints alone add no requirements.\n"
         "NEGATIVE / PRESERVATION CONSTRAINTS:\n"
-        "- Explicit prohibitions and preservation/completeness invariants are "
-        "requirements too, not merely commentary about the process. Preserve "
-        "them by their meaning, not by a negative prefix alone.\n"
-        "- When an explicit constraint governs correctness or coverage of the "
-        "output, retain it as a distinct domainless obligation with required=true. "
-        "Keep its quantifier, subject and prohibitive/preservation meaning; do "
-        "not replace it with a weaker positive action or technical Concern.\n"
-        "- For example, requesting a comparison plus 'retain every stated "
-        "limitation' requires both the comparison and retention obligation. "
-        "A request to validate output does not subsume a separate no-omission "
-        "constraint. Preserve both when both are explicitly requested.\n"
-        "- Distinguish meaningful constraints from conversational filler, "
-        "irrelevant negatives and examples not asserted as requirements. "
-        "Do not add a coverage obligation when it is absent from the request.\n"
-        "- For example, reviewing endpoint errors and transaction consistency "
-        "preserves two independent subjects; requesting a cited report adds an "
-        "output obligation, not a concern about writing reports.\n"
-        "- Keep a simple single-subject request simple. There is no fixed item "
-        "count and these arrays are not a task plan.\n"
-        "- Preserve any supplied IDs, required values, and non-empty domains.\n"
-        "- A canonical enum value alone is not sufficient: a concern's domain "
-        "must match its technical subject using the subject-domain guidance. "
-        "Do not assign an unrelated domain merely because it appears elsewhere "
-        "in the request. Cross-domain concerns must retain their full subject; "
-        "do not invent a domain relationship to resolve ambiguity.\n"
-        "- Otherwise assign unique O1, O2, ... and C1, C2, ... in request order; "
-        "never merge independent subjects or remove an item to fit a summary.\n"
-        "- Use empty arrays when the request contains no item of that kind.\n"
-        "- Use only the two root arrays and their schema fields; return no task, "
-        "dependency, verification, repair, or answer fields.\n"
-        "Before returning, compare all request clauses against both arrays: "
-        "every explicit correctness constraint must be represented with its "
-        "required value and polarity preserved, including trailing constraints. "
-        "Do not emit the comparison or add fields; return JSON only.\n\n"
+        "- Count a negative only when it affects requested correctness; do not map every 'do not' to an obligation.\n"
+        "- If the request universally requires identified requirements/items/concerns to be preserved, represented, included, covered or accounted for, or forbids their omission/drop/loss, add a distinct required domainless O preserving subject, quantifier and polarity. Do so only when explicit; never convert it to C because technical domains appear elsewhere. A domain-specific concern needs an explicit domain relation in that request clause.\n"
+        "- Keep requested dependency/evidence/validation duties as distinct domainless O when independently checkable. Do not invent facts, IDs, subjects or domain relations; do not merge independent O/C. No task plan or extra output fields. Return JSON only.\n\n"
         "REQUEST DOMAINS (scope hints only):\n"
         f"{', '.join(request_domains) or 'none'}\n\n"
         "SUBJECT-DOMAIN GUIDANCE (existing registry, not new requirements):\n"
@@ -205,6 +213,8 @@ def _records(payload: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]:
 
 def parse_obligation_concern_output(
     payload: Mapping[str, Any] | str,
+    *,
+    request: str | None = None,
 ) -> ObligationConcernExtraction:
     """Parse structured obligations and concerns without creating task plans.
 
@@ -250,6 +260,18 @@ def parse_obligation_concern_output(
         item = Concern(identifier, description, domain)
         concerns.append(item)
 
+    if request is not None:
+        explicitly_scoped_domains = _explicit_completeness_domains(request)
+        for concern in concerns:
+            if not _is_plan_wide_completeness_constraint(concern.description):
+                continue
+            if concern.domain not in explicitly_scoped_domains:
+                raise ValueError(
+                    f"concern {concern.concern_id} classifies a plan-wide completeness "
+                    "constraint as a technical concern with no request-supported domain; "
+                    "represent it as a required domainless obligation"
+                )
+
     return ObligationConcernExtraction(obligations=obligations, concerns=concerns)
 
 
@@ -272,7 +294,7 @@ async def extract_obligations_and_concerns(
     )
     if metrics is not None:
         metrics.add_usage(result.usage)
-    extraction = parse_obligation_concern_output(result.text)
+    extraction = parse_obligation_concern_output(result.text, request=request)
     request_domains = set(detect_domains(request))
     for concern in extraction.concerns:
         validate_domain(concern.domain)

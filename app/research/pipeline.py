@@ -28,6 +28,7 @@ from app.research.product_intents import (
 )
 from app.research.plan_verification import (
     decide_repair,
+    repair_preservation_contract,
     validate_repaired_plan,
     verify_task_plan,
 )
@@ -43,6 +44,18 @@ CONDITIONS = {"A", "B", "C", "C-P", "C-N", "C-O"}
 _LEXICAL_FALLBACK_FILLERS = frozenset(
     {"what", "which", "who", "where", "when", "why", "how", "doe", "do", "did", "use", "used", "dùng", "gì"}
 )
+
+
+def _planner_context(hits: list[SourceChunk]) -> str:
+    """Pass selected P guidance as compact ID/name/rule lines, without changing retrieval."""
+
+    lines = []
+    for chunk in hits:
+        title = chunk.source_name.removeprefix("planning_").removesuffix(".md")
+        rule = " ".join(chunk.text.split())
+        lines.append(f"{chunk.chunk_id}|{title}:{rule}")
+    return "\n".join(lines)
+
 
 class ResearchPipeline:
     def __init__(
@@ -340,7 +353,7 @@ class ResearchPipeline:
                     metrics.retrieval_latency_ms += int(
                         (time.perf_counter() - retrieval_started) * 1000
                     )
-                    planning_context = "\n\n".join(f"[{c.chunk_id}] {c.text}" for c in planning_hits)
+                    planning_context = _planner_context(planning_hits)
                     fallback_reason = (
                         None
                         if planning_hits
@@ -431,6 +444,7 @@ class ResearchPipeline:
                             (*verification.missing_concerns, *verification.misrouted_concerns)
                         )),
                         missing_obligation_ids=verification.missing_required_obligations,
+                        preservation=repair_preservation_contract(plan, verification),
                     )
                     repaired_plan = None
                     repaired_verification = None

@@ -4,9 +4,12 @@ import json
 import pytest
 
 from app.core.types import ProviderResult, RunMetrics, Usage
+from app.research.decomposer import build_task_plan_prompt
 from app.research.obligation_concern_extraction import (
     build_extraction_prompt,
     EXTRACTION_PROMPT_VERSION,
+    EXTRACTION_RESPONSE_SCHEMA,
+    EXTRACTION_SYSTEM_PROMPT,
     extract_obligations_and_concerns,
     parse_obligation_concern_output,
 )
@@ -22,11 +25,102 @@ def test_extraction_prompt_separates_atomic_subjects_from_process_instructions()
     )
     prompt = build_extraction_prompt(request)
     assert "independently checkable" in prompt
-    assert "not a technical concern" in prompt
-    assert "domainless obligations" in prompt
+    assert "C = a technical subject/risk" in prompt
+    assert "domainless O" in prompt
     assert "security, database, api_architecture" in prompt
     assert prompt.endswith(request)
     assert '"domain":"general"' not in prompt
+
+
+def test_extraction_contract_marks_explicit_completeness_as_domainless_required():
+    request = "Review a design and preserve every identified requirement."
+    prompt = build_extraction_prompt(request)
+    obligation_schema = EXTRACTION_RESPONSE_SCHEMA["properties"]["obligations"]
+
+    assert "explicit completeness or no-omission constraint" in EXTRACTION_SYSTEM_PROMPT
+    assert "distinct domainless obligation with required=true" in obligation_schema["description"]
+    assert "required=true" in obligation_schema["description"]
+    assert "universally requires identified requirements/items/concerns" in prompt
+    assert "preserve every identified requirement" in prompt
+
+
+@pytest.mark.parametrize("constraint", [
+    "Ensure no identified requirement is omitted.",
+    "Preserve every required item in the implementation plan.",
+    "Do not drop any required concern or obligation.",
+    "Every identified requirement must be represented in the final plan.",
+    "Make sure every identified requirement is covered.",
+])
+def test_plan_wide_completeness_constraints_remain_domainless_and_reach_planner(constraint):
+    request = f"Review authentication controls. {constraint}"
+    payload = {
+        "obligations": [
+            {"obligation_id": "O1", "description": "Review authentication controls", "required": True},
+            {"obligation_id": "O2", "description": constraint.rstrip("."), "required": True},
+        ],
+        "concerns": [],
+    }
+
+    class Provider:
+        async def generate_structured(self, *, system, user, response_schema):
+            assert "NEGATIVE / PRESERVATION CONSTRAINTS" in user
+            assert "domainless O" in user
+            return ProviderResult(text=json.dumps(payload))
+
+    extracted = asyncio.run(extract_obligations_and_concerns(Provider(), request))
+    assert extracted.to_dict() == payload
+    assert all(item.required for item in extracted.obligations)
+    assert all(not hasattr(item, "domain") for item in extracted.obligations)
+    planner_prompt = build_task_plan_prompt(request, extraction=extracted)
+    plan_input = json.loads(planner_prompt.split("INPUT JSON:\n", 1)[1])
+    assert plan_input["required_obligations"]["O2"] == constraint.rstrip(".")
+    assert "Keep domainless process/output O domainless" in planner_prompt
+
+
+@pytest.mark.parametrize("constraint", [
+    "Do not silently omit any identified requirement.",
+    "Ensure no identified requirement is omitted.",
+    "Every identified requirement must be represented.",
+    "Preserve all required items.",
+    "Summarize without omitting required constraints.",
+    "Make sure every identified requirement is covered.",
+])
+def test_extraction_rejects_unscoped_completeness_concern_with_technical_domain(constraint):
+    request = f"Review the architecture, database and security design. {constraint}"
+    payload = {
+        "obligations": [],
+        "concerns": [{
+            "concern_id": "C1",
+            "description": constraint.rstrip("."),
+            "domain": "security",
+        }],
+    }
+
+    class Provider:
+        async def generate_structured(self, **kwargs):
+            return ProviderResult(text=json.dumps(payload))
+
+    with pytest.raises(ValueError, match="plan-wide completeness.*no request-supported domain"):
+        asyncio.run(extract_obligations_and_concerns(Provider(), request))
+
+
+def test_unrelated_negative_technical_concern_is_not_misclassified_as_completeness():
+    request = "Review security controls; do not expose any authentication credentials."
+    payload = {
+        "obligations": [],
+        "concerns": [{
+            "concern_id": "C1",
+            "description": "Authentication credential exposure",
+            "domain": "security",
+        }],
+    }
+
+    class Provider:
+        async def generate_structured(self, **kwargs):
+            return ProviderResult(text=json.dumps(payload))
+
+    result = asyncio.run(extract_obligations_and_concerns(Provider(), request))
+    assert result.concerns[0].domain == "security"
 
 
 def test_structured_extraction_preserves_distinct_requirements_and_planner_handoff():
@@ -66,10 +160,49 @@ def test_structured_extraction_preserves_distinct_requirements_and_planner_hando
     assert extraction.to_dict() == payload
     assert len({item.obligation_id for item in extraction.obligations}) == len(payload["obligations"])
     handoff = build_task_plan_prompt(request, extraction=extraction)
-    for item in extraction.obligations:
-        assert f"{item.obligation_id}: {item.description}" in handoff
-    for item in extraction.concerns:
-        assert f"{item.concern_id}: {item.description} (domain={item.domain})" in handoff
+    plan_input = json.loads(handoff.split("INPUT JSON:\n", 1)[1])
+    assert list(plan_input["required_obligations"]) == [
+        item.obligation_id for item in extraction.obligations if item.required
+    ]
+    assert list(plan_input["concerns"]) == [
+        item.concern_id for item in extraction.concerns
+    ]
+    assert all(item["domain"] in REGISTRY for item in plan_input["concerns"].values())
+    assert handoff.count(request) == 1
+
+
+def test_compact_planner_input_contains_contract_once_and_treats_p_ids_as_context():
+    request = "Review database transactions and retrieve supporting planning evidence."
+    payload = {
+        "obligations": [{
+            "obligation_id": "O-DB", "description": "Review database transaction consistency", "required": True
+        }],
+        "concerns": [{
+            "concern_id": "C-DB", "description": "Transaction consistency", "domain": "database"
+        }],
+    }
+
+    class Provider:
+        async def generate_structured(self, **kwargs):
+            return ProviderResult(text=json.dumps(payload))
+
+    extraction = asyncio.run(extract_obligations_and_concerns(Provider(), request))
+    prompt = build_task_plan_prompt(
+        request,
+        "src_planning_database_c0000|database:Review transaction and consistency obligations.",
+        extraction,
+    )
+    plan_input = json.loads(prompt.split("INPUT JSON:\n", 1)[1])
+    assert plan_input["request"] == request
+    assert len(plan_input["required_obligations"]) == 1 and len(plan_input["concerns"]) == 1
+    assert plan_input["planning_context"] == [
+        "src_planning_database_c0000|database:Review transaction and consistency obligations."
+    ]
+    assert prompt.count(request) == 1
+    assert prompt.count("Review database transaction consistency") == 1
+    assert "P guides only; it adds no requirement and proves no retrieval" in prompt
+    assert "No locator IDs, placeholders or guessed facts" in prompt
+    assert "JSON only; no reasoning/prose" in prompt
 
 
 @pytest.mark.parametrize(
@@ -85,7 +218,7 @@ def test_structured_extraction_preserves_distinct_requirements_and_planner_hando
 def test_extraction_boundary_does_not_invent_items_or_expand_simple_output(user_request, payload):
     class Provider:
         async def generate_structured(self, **kwargs):
-            assert "Do not invent subjects" in kwargs["user"]
+            assert "Do not invent facts, IDs, subjects" in kwargs["user"]
             return ProviderResult(text=json.dumps(payload))
 
     result = asyncio.run(extract_obligations_and_concerns(Provider(), user_request))

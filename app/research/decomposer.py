@@ -112,7 +112,11 @@ TASK_PLAN_RESPONSE_SCHEMA = {
                     "goal": {"type": "string", "minLength": 1},
                     "domain": {"type": "string", "enum": list(CANONICAL_TASK_DOMAINS)},
                     "depends_on": {"type": "array", "items": {"type": "string", "minLength": 1}},
-                    "evidence_needs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "evidence_needs": {
+                        "type": "array",
+                        "description": "Plain-language subject search phrases; never source, chunk, or Planning KB IDs.",
+                        "items": {"type": "string", "minLength": 1},
+                    },
                     "covers_obligations": {"type": "array", "uniqueItems": True, "items": {"type": "string", "minLength": 1}},
                     "covers_concerns": {"type": "array", "uniqueItems": True, "items": {"type": "string", "minLength": 1}},
                 },
@@ -125,13 +129,10 @@ TASK_PLAN_RESPONSE_SCHEMA = {
     "additionalProperties": False,
 }
 PLANNER_SYSTEM_PROMPT = (
-    "TASK_PLAN_BUILDER. Return exactly one compact JSON object matching the "
-    "task-plan schema. Preserve explicit obligations and dependencies; keep "
-    "goals concise and evidence_needs as short subject-specific search phrases, "
-    "not explanations. Do not omit subjects or constraints. Do not add "
-    "verification, repair, worker, dispatch, or execution fields."
+    "TASK_PLAN_BUILDER. Return one concise JSON object matching the supplied "
+    "schema. Preserve request meaning. Return JSON only; no prose or extra fields."
 )
-TASK_PLAN_PROMPT_VERSION = "task-plan-explicit-coverage-compact-semantic-repair-v6"
+TASK_PLAN_PROMPT_VERSION = "task-plan-compact-semantic-budget-v9"
 _TASK_ROOT_FIELDS = frozenset({"tasks"})
 _TASK_FIELDS = frozenset(
     {"task_id", "id", "goal", "domain", "depends_on", "evidence_needs", "covers_obligations", "covers_concerns"}
@@ -226,18 +227,24 @@ def understand_request(request: str) -> RequestUnderstanding:
 
 def _format_requirements(
     extraction: ObligationConcernExtraction | None,
-) -> tuple[str, str]:
+) -> tuple[dict[str, str], dict[str, str], dict[str, list[str]]]:
     if extraction is None:
-        return "none", "none"
-    obligations = "\n".join(
-        f"- {item.obligation_id}: {item.description} (required={item.required})"
+        return {}, {}, {}
+    required_obligations = {
+        item.obligation_id: item.description
         for item in extraction.obligations
-    ) or "none"
-    concerns = "\n".join(
-        f"- {item.concern_id}: {item.description} (domain={item.domain})"
+        if item.required
+    }
+    optional_obligations = {
+        item.obligation_id: item.description
+        for item in extraction.obligations
+        if not item.required
+    }
+    concerns = {
+        item.concern_id: {"text": item.description, "domain": item.domain}
         for item in extraction.concerns
-    ) or "none"
-    return obligations, concerns
+    }
+    return required_obligations, optional_obligations, concerns
 
 
 def build_task_plan_prompt(
@@ -248,57 +255,25 @@ def build_task_plan_prompt(
     """Build the bounded task-plan prompt from request-owned inputs."""
 
     understanding = understand_request(request)
-    obligations, concerns = _format_requirements(extraction)
+    required_obligations, optional_obligations, concerns = _format_requirements(extraction)
+    input_contract = {
+        "request": understanding.normalized_request,
+        "required_obligations": required_obligations,
+        "optional_obligations": optional_obligations,
+        "concerns": concerns,
+        "planning_context": [
+            line.strip() for line in planning_context.splitlines() if line.strip()
+        ],
+    }
     return (
-        "OUTPUT PROTOCOL:\n"
-        "Return exactly one JSON object and no markdown or explanation. Use root key tasks; "
-        "each task must include task_id, goal, domain, depends_on, evidence_needs, "
-        "covers_obligations, and covers_concerns.\n\n"
         "RULES:\n"
-        "- Keep obligations and concerns distinct from tasks.\n"
-        "- Return covers_obligations and covers_concerns on every task. The "
-        "covers_obligations union must include every ID marked required=true "
-        "under EXPLICIT OBLIGATIONS; the covers_concerns union must include "
-        "every ID under EXPLICIT CONCERNS. IDs in both coverage arrays must "
-        "come from those sections; never invent IDs, repeat an ID within "
-        "one coverage array, or omit a required ID from the plan union. "
-        "A domainless obligation is not optional: required=true still applies. "
-        "Group related obligations where valid, including process/output work, "
-        "but retain each claimed subject and constraint in the task goal.\n"
-        "- Retain every required obligation, including process/output and "
-        "negative preservation constraints, in a specific actionable goal. "
-        "Do not claim coverage with IDs alone. Keep independent technical "
-        "subjects in tasks of their matching canonical domain, not one vague "
-        "cross-domain summary. Related obligations may share a task; there is "
-        "no fixed task count. Preserve required/optional meaning and polarity.\n"
-        "- Every explicit concern must be retained in at least one task.goal. "
-        "Use its full subject text, not only its ID or evidence_needs; keep its "
-        "domain when it is not general.\n"
-        "- Keep goal wording concise while retaining all required subjects and "
-        "constraints. Keep evidence_needs to short, subject-specific search "
-        "phrases, not explanations. Prefer compact JSON.\n"
-        "- Preserve request-stated dependency direction in depends_on.\n"
-        "- depends_on entries must be exact IDs of tasks in this plan, never "
-        "names or descriptions. Do not invent ordering when none is required.\n"
-        "- When supporting evidence is explicitly requested, technical tasks "
-        "must provide evidence_needs as subject-specific search phrases. "
-        "Derive them from the task goal, related obligations/concerns and "
-        "available planning context; describe needed evidence, not guessed chunks. "
-        "Do not use empty arrays, placeholder words or Planning KB locator IDs "
-        "as substitutes. Do not invent facts or pretend retrieval occurred.\n"
-        "- Use only security, database, or api_architecture task domains.\n"
-        "- Emit no plan-verification, repair, worker, dispatch, or execution fields.\n"
-        "Return JSON only.\n\n"
-        "CURRENT REQUEST:\n"
-        f"{understanding.normalized_request}\n\n"
-        "REQUEST DOMAINS (routing hints only):\n"
-        f"{', '.join(understanding.domains) or 'none'}\n\n"
-        "EXPLICIT OBLIGATIONS:\n"
-        f"{obligations}\n\n"
-        "EXPLICIT CONCERNS:\n"
-        f"{concerns}\n\n"
-        "PLANNING EVIDENCE (guidance only; never a new requirement):\n"
-        f"{planning_context.strip() or 'none'}"
+        "- Cover every required_obligations key and every concerns key in the matching coverage arrays; optional O may be used without promoting it. Use only supplied O/C IDs. IDs alone are not coverage: goals retain full subject/action/constraint/polarity.\n"
+        "- Match technical subjects to security, database or api_architecture; preserve concern domains. Keep domainless process/output O domainless and attach it to its deliverable task without inventing a domain or evidence need.\n"
+        "- Use only request-stated dependency edges/direction; depends_on are exact task IDs. No invented ordering.\n"
+        "- If support is requested, technical tasks need short natural-language subject search needs based on goal/P. No locator IDs, placeholders or guessed facts. P guides only; it adds no requirement and proves no retrieval.\n"
+        "- Input maps O IDs to text and C IDs to text/domain; P rows are ID|name:rule. No fixed task count. Concise goals/needs. JSON only; no reasoning/prose.\n\n"
+        "INPUT JSON:\n"
+        f"{json.dumps(input_contract, ensure_ascii=False, separators=(',', ':'))}"
     )
 
 
@@ -436,59 +411,97 @@ def build_task_plan_repair_prompt(
     preservation: dict | None = None,
 ) -> str:
     """Request one bounded correction without widening the planning scope."""
-
-    base = build_task_plan_prompt(request, planning_context, extraction)
-    static_rules, dynamic_inputs = base.split("CURRENT REQUEST:\n", 1)
-    bounded_output = previous_output
-    concerns = [
-        item for item in (extraction.concerns if extraction else [])
-        if item.concern_id in missing_concern_ids
-    ]
-    concern_feedback = ""
-    obligation_feedback = ""
-    obligations = [
-        item for item in (extraction.obligations if extraction else [])
-        if item.obligation_id in missing_obligation_ids
-    ]
-    if obligations:
-        obligation_feedback = (
-            "REQUIRED OBLIGATION COVERAGE:\n"
-            + "\n".join(
-                f"- {item.obligation_id}: task.goal must retain {item.description} "
-                f"(required={item.required})." for item in obligations
-            ) + "\n\n"
-        )
-    if concerns:
-        concern_feedback = (
-            "REQUIRED CONCERN COVERAGE:\n"
-            + "\n".join(
-                f"- {item.concern_id}: task.goal must retain the full subject: "
-                f"{item.description} (domain={item.domain})."
-                for item in concerns
-            )
-            + "\nDo not substitute concern IDs or evidence_needs for goal coverage. "
-            "Coverage IDs and retained goal text must both be correct.\n\n"
-        )
+    required_obligations, optional_obligations, concerns = _format_requirements(extraction)
+    valid_tasks = _complete_task_prefix(previous_output)
+    input_contract = {
+        "request": " ".join(request.split()),
+        "required_obligations": required_obligations,
+        "optional_obligations": optional_obligations,
+        "concerns": concerns,
+        "planning_context": [line.strip() for line in planning_context.splitlines() if line.strip()],
+        "valid_partial_tasks": valid_tasks,
+    }
+    preserve = _compact_preservation(preservation)
     return (
-        f"{static_rules}"
-        "BOUNDED REPAIR RULES:\n"
-        "Return one corrected JSON object only. Preserve all valid IDs and "
-        "request-stated dependency direction. Return the complete plan, not a "
-        "replacement design: KEEP fields locked by PRESERVATION JSON exactly. "
-        "Keep already-verified coverage for each task; append missing coverage "
-        "only when the updated goal actually satisfies it. Add missing process "
-        "obligations and subject-specific evidence queries; do not drop good "
-        "tasks to fix another. Change only fields identified by diagnostics.\n\n"
-        f"CURRENT REQUEST:\n{dynamic_inputs}\n\n"
-        f"{obligation_feedback}"
-        f"{concern_feedback}"
-        "PRESERVATION JSON:\n"
-        f"{json.dumps(preservation or {}, ensure_ascii=False)}\n\n"
-        "PREVIOUS INVALID TASK PLAN:\n"
-        f"{bounded_output}\n\n"
-        "VALIDATION ERROR:\n"
-        f"{error}"
+        "Repair the invalid/incomplete plan. Return the complete compact JSON object per schema. "
+        "Keep every valid partial task and field; restore all required/concern IDs and meanings. "
+        "Use only canonical domains: security, database or api_architecture; keep exact request-stated dependency edges and natural-language subject search needs; "
+        "never use context/source IDs as evidence_needs. Change only what is needed; invent nothing.\n"
+        f"PARSE ERROR: {error}\n"
+        f"PRESERVE: {json.dumps(preserve, ensure_ascii=False, separators=(',', ':'))}\n"
+        f"INPUT: {json.dumps(input_contract, ensure_ascii=False, separators=(',', ':'))}"
     )
+
+
+def _complete_task_prefix(previous_output: str) -> list[dict[str, Any]]:
+    """Keep only complete task objects from an invalid/truncated JSON prefix."""
+
+    try:
+        decoded = json.loads(previous_output)
+        tasks = decoded.get("tasks", []) if isinstance(decoded, Mapping) else []
+        return [dict(task) for task in tasks if isinstance(task, Mapping)]
+    except (TypeError, ValueError):
+        pass
+
+    match = re.search(r'"tasks"\s*:\s*\[', previous_output)
+    if match is None:
+        return []
+    tasks: list[dict[str, Any]] = []
+    depth = 0
+    in_string = False
+    escaped = False
+    start = None
+    for index in range(match.end(), len(previous_output)):
+        char = previous_output[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{" and depth == 0:
+            start = index
+            depth = 1
+        elif char == "{" and depth > 0:
+            depth += 1
+        elif char == "}" and depth > 0:
+            depth -= 1
+            if depth == 0 and start is not None:
+                try:
+                    task = json.loads(previous_output[start:index + 1])
+                except ValueError:
+                    task = None
+                if isinstance(task, dict):
+                    tasks.append(task)
+                start = None
+        elif char == "]" and depth == 0:
+            break
+    return tasks
+
+
+def _compact_preservation(preservation: Mapping[str, Any] | None) -> dict[str, list[str]]:
+    """Name locked fields; their actual values are already in the plan/input."""
+
+    if not isinstance(preservation, Mapping):
+        return {}
+    field_names = {
+        "goal_must_retain": "goal",
+        "domain": "domain",
+        "depends_on": "depends_on",
+        "evidence_needs": "evidence_needs",
+        "covers_obligations": "covers_obligations",
+        "covers_concerns": "covers_concerns",
+    }
+    compact: dict[str, list[str]] = {}
+    for lock in preservation.get("preserve_tasks", []):
+        if not isinstance(lock, Mapping) or not isinstance(lock.get("task_id"), str):
+            continue
+        compact[lock["task_id"]] = [field for key, field in field_names.items() if key in lock]
+    return compact
 
 
 def build_semantic_task_plan_repair_prompt(
@@ -497,6 +510,7 @@ def build_semantic_task_plan_repair_prompt(
     *,
     missing_obligation_ids: Sequence[str] = (),
     missing_concern_ids: Sequence[str] = (),
+    preservation: Mapping[str, Any] | None = None,
 ) -> str:
     """Build a compact, evidence-bounded repair for a parsed TaskPlan.
 
@@ -535,20 +549,32 @@ def build_semantic_task_plan_repair_prompt(
                 f"{concern.description}"
             )
 
-    diagnostics = "\n".join(f"- {item}" for item in verifier_diagnostics) or "- none"
+    diagnostics = "\n".join(dict.fromkeys(verifier_diagnostics)) or "none"
     definition_block = "\n".join(definitions) or "none"
+    evidence_need_feedback = ""
+    if any("evidence_needs" in item for item in verifier_diagnostics):
+        evidence_need_feedback = (
+            "EVIDENCE_NEEDS: For diagnosed tasks replace only invalid values with concise "
+            "plain-language, subject-specific search phrases; no source/chunk/Planning KB IDs. "
+            "Keep every other value.\n"
+        )
+    compact_preservation = _compact_preservation(preservation)
+    requirement_ids = {
+        "required_obligation_ids": [item.obligation_id for item in plan.obligations if item.required],
+        "concern_ids": [item.concern_id for item in plan.concerns],
+    }
     return (
-        "Fix only the listed verification issues. Return the complete corrected "
-        "TaskPlan JSON using the supplied structured schema. Preserve unaffected "
-        "tasks, IDs, domains, dependencies, evidence_needs, coverage, and the "
-        "subject and polarity of each required definition. Do not invent requirements, "
-        "evidence, task IDs, or dependency edges.\n\n"
+        "Fix only diagnosed fields and return the complete concise plan per schema. Preserve all other values, task IDs, "
+        "dependency edges, coverage and requirement polarity; invent nothing.\n"
+        f"{evidence_need_feedback}"
+        f"REQUIRED IDS: {json.dumps(requirement_ids, separators=(',', ':'))}\n"
         "CURRENT TASK PLAN:\n"
-        f"{json.dumps(task_plan, ensure_ascii=False, separators=(',', ':'))}\n\n"
+        f"{json.dumps(task_plan, ensure_ascii=False, separators=(',', ':'))}\n"
         "VERIFIER DIAGNOSTICS:\n"
-        f"{diagnostics}\n\n"
-        "REQUIRED DEFINITIONS:\n"
-        f"{definition_block}"
+        f"{diagnostics}\n"
+        "PRESERVATION JSON:\n"
+        f"{json.dumps(compact_preservation, separators=(',', ':'))}\n"
+        f"REQUIRED DEFINITIONS:\n{definition_block}"
     )
 
 

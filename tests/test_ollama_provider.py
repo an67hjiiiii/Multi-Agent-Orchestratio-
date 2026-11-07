@@ -100,13 +100,13 @@ def test_ollama_structured_planning_budget_is_per_call(monkeypatch):
 def test_task_plan_config_is_independent_of_global_output_budget(monkeypatch):
     from app.core.config import RuntimeConfig
 
-    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "1400")
+    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "700")
     monkeypatch.delenv("TASK_PLAN_MAX_OUTPUT_TOKENS", raising=False)
 
     config = RuntimeConfig.from_env()
 
-    assert config.max_output_tokens == 1400
-    assert config.task_plan_max_output_tokens == 700
+    assert config.max_output_tokens == 700
+    assert config.task_plan_max_output_tokens == 900
 
 
 @pytest.mark.parametrize("marker", ["VANILLA_RAG_ANSWERER", "WORKER"])

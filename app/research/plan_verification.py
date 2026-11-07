@@ -9,6 +9,7 @@ existing task-validator contract.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import json
 import re
 from dataclasses import dataclass, field, replace
 from typing import Literal
@@ -218,11 +219,44 @@ def verify_task_plan(
             elif identifier not in task_coverage[task.task_id]["concern_ids"]:
                 errors.append(f"task {task.task_id} does not retain concern {identifier} in its canonical domain")
 
-    if _requests_supporting_evidence(plan):
-        for task in plan.tasks:
-            technical_subject = task.domain in detect_domains(task.goal) or bool(task_coverage[task.task_id]["concern_ids"])
-            if technical_subject and not _meaningful_evidence_needs(task.evidence_needs):
-                errors.append(f"task {task.task_id} requires subject-specific evidence_needs for requested supporting evidence")
+    supporting_evidence_requested = _requests_supporting_evidence(plan)
+    for task in plan.tasks:
+        locators = _evidence_need_locator_items(task.evidence_needs)
+        if locators:
+            detail = (
+                f"current value={json.dumps(task.evidence_needs, ensure_ascii=False)} "
+                f"contains source/chunk/Planning KB locator IDs {json.dumps(locators, ensure_ascii=False)}"
+            )
+            if supporting_evidence_requested and (
+                task.domain in detect_domains(task.goal)
+                or bool(task_coverage[task.task_id]["concern_ids"])
+            ):
+                errors.append(
+                    f"task {task.task_id} requires subject-specific evidence_needs for requested "
+                    f"supporting evidence; {detail}; expected plain-language, subject-specific "
+                    "search phrases describing information to find, never locator IDs"
+                )
+            else:
+                errors.append(
+                    f"task {task.task_id} evidence_needs {detail}; expected plain-language, "
+                    "subject-specific search phrases, never locator IDs"
+                )
+            continue
+        technical_subject = (
+            task.domain in detect_domains(task.goal)
+            or bool(task_coverage[task.task_id]["concern_ids"])
+        )
+        if (
+            supporting_evidence_requested
+            and technical_subject
+            and not _meaningful_evidence_needs(task.evidence_needs)
+        ):
+            errors.append(
+                f"task {task.task_id} requires subject-specific evidence_needs for requested "
+                f"supporting evidence; current value={json.dumps(task.evidence_needs, ensure_ascii=False)} "
+                "is empty or generic; expected plain-language, subject-specific search phrases "
+                "describing information to find"
+            )
 
     if missing_required:
         errors.append(
@@ -642,11 +676,33 @@ def _requests_supporting_evidence(plan: TaskPlan) -> bool:
 
 def _meaningful_evidence_needs(values: list[str]) -> bool:
     generic = terms("evidence source sources relevant supporting planning context document task user request")
-    return any(
-        terms(value) - generic
+    if not isinstance(values, list) or not values:
+        return False
+    for value in values:
+        if not isinstance(value, str) or not value.strip():
+            return False
+        if _evidence_need_locator_items([value]):
+            return False
+        if re.fullmatch(r"[OCTE]\d+", value.strip(), re.IGNORECASE):
+            return False
+        if not (terms(value) - generic):
+            return False
+    return True
+
+
+_EVIDENCE_LOCATOR_PATTERN = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:src|source|chunk|evidence|planning|kb)[_:#]"
+    r"[A-Za-z0-9][A-Za-z0-9_.:#/-]*"
+)
+
+
+def _evidence_need_locator_items(values: list[str]) -> list[str]:
+    """Return evidence-needs entries containing structured source/context locators."""
+    return [
+        value
         for value in values
-        if not value.startswith("src_") and not re.fullmatch(r"[OCTE]\d+", value.strip(), re.IGNORECASE)
-    )
+        if isinstance(value, str) and _EVIDENCE_LOCATOR_PATTERN.search(value)
+    ]
 
 
 def _obligation_signature(plan: TaskPlan) -> tuple[tuple[str, str, bool], ...]:

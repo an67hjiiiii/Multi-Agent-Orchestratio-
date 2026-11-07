@@ -19,8 +19,8 @@ class CapturingProvider:
     async def generate_structured(self, *, system, user, response_schema):
         self.prompt = user
         assert "NEGATIVE / PRESERVATION CONSTRAINTS" in user
-        assert "required=true" in user
-        assert "Do not add a coverage obligation when it is absent" in user
+        assert "distinct required domainless O" in user
+        assert "Do so only when explicit" in user
         schema = response_schema["properties"]["obligations"]["items"]
         assert set(schema["properties"]) == {"obligation_id", "description", "required"}
         return ProviderResult(text=json.dumps(self.payload))
@@ -62,7 +62,8 @@ def test_explicit_coverage_obligation_is_preserved_without_domain_or_id_rewrite(
     assert ids == [item["obligation_id"] for item in payload["obligations"]]
     assert len(ids) == len(set(ids))
     handoff = build_task_plan_prompt(user_request, extraction=result)
-    assert f"REQ-COVERAGE: {constraint} (required=True)" in handoff
+    planner_input = json.loads(handoff.split("INPUT JSON:\n", 1)[1])
+    assert planner_input["required_obligations"]["REQ-COVERAGE"] == constraint
     assert provider.prompt.endswith(user_request)
 
 
@@ -78,6 +79,6 @@ def test_simple_request_has_no_automatically_appended_coverage_requirement():
 def test_prompt_explicitly_retains_negative_constraints_by_meaning_not_prefix():
     prompt = build_extraction_prompt("Assess database constraints; keep the report complete.")
     assert "NEGATIVE / PRESERVATION CONSTRAINTS" in prompt
-    assert "by their meaning, not by a negative prefix alone" in prompt
-    assert "conversational filler" in prompt
-    assert "every explicit correctness constraint" in prompt
+    assert "do not map every 'do not' to an obligation" in prompt
+    assert "Domain hints alone add no requirements" in prompt
+    assert "Do so only when explicit" in prompt

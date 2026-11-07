@@ -19,6 +19,7 @@ from app.research.decomposer import (
     decompose_plan,
     detect_domains,
     parse_task_plan_output,
+    task_plan_response_schema,
     understand_request,
 )
 
@@ -186,19 +187,22 @@ def test_task_plan_prompt_keeps_group_a_inputs_and_excludes_later_stages():
         extraction,
     )
 
-    assert "O1: Review authentication." in prompt
-    assert "C1: Check the API response." in prompt
+    plan_input = json.loads(prompt.split("INPUT JSON:\n", 1)[1])
+    assert plan_input["required_obligations"] == {"O1": "Review authentication."}
+    assert plan_input["concerns"] == {
+        "C1": {"text": "Check the API response.", "domain": "api_architecture"}
+    }
     assert "depends_on" in prompt
     assert "Plan Verification" not in prompt
-    assert "worker" in prompt
-    assert "dispatch" in prompt
+    assert "worker" not in prompt.casefold()
+    assert "dispatch" not in prompt.casefold()
     assert TASK_PLAN_SCHEMA not in prompt
     assert "Schema:" not in prompt
     assert "REQUIREMENTS JSON" not in prompt
-    assert "required=true" in prompt
-    assert "domain=api_architecture" in prompt
-    assert "covers_obligations" in prompt
-    assert "covers_concerns" in prompt
+    assert list(plan_input["required_obligations"]) == ["O1"]
+    assert list(plan_input["concerns"]) == ["C1"]
+    task_properties = task_plan_response_schema(extraction)["properties"]["tasks"]["items"]["properties"]
+    assert {"covers_obligations", "covers_concerns", "depends_on", "evidence_needs"} <= set(task_properties)
 
 
 def test_task_plan_prompt_requests_compact_fields_without_dropping_constraints():
@@ -206,9 +210,9 @@ def test_task_plan_prompt_requests_compact_fields_without_dropping_constraints()
         "Review authentication, preserve the dependency order, and retrieve evidence."
     )
 
-    assert "Keep goal wording concise" in prompt
-    assert "short, subject-specific search phrases" in prompt
-    assert "retaining all required subjects and constraints" in prompt
+    assert "No fixed task count" in prompt
+    assert "short natural-language subject search needs" in prompt
+    assert "goals retain full subject/action/constraint/polarity" in prompt
 
 
 def test_decompose_plan_performs_at_most_one_bounded_repair_and_tracks_usage():
@@ -234,7 +238,7 @@ def test_decompose_plan_performs_at_most_one_bounded_repair_and_tracks_usage():
     assert result.repair_attempted is True
     assert result.tasks[1].depends_on == ["T1"]
     assert len(provider.calls) == 2
-    assert "PREVIOUS INVALID TASK PLAN" in provider.calls[1][1]
+    assert '"valid_partial_tasks":[]' in provider.calls[1][1]
     assert metrics.llm_calls == 2
     assert metrics.input_tokens == 8
     assert metrics.output_tokens == 6

@@ -4,15 +4,16 @@ import json
 
 import pytest
 
-from app.core.types import Concern, Obligation, ObligationConcernExtraction, ProviderResult, Task, TaskPlan
+from app.core.types import Concern, Obligation, ObligationConcernExtraction, ProviderResult, SourceChunk, Task, TaskPlan
 from app.research.decomposer import (
     build_semantic_task_plan_repair_prompt,
-    build_task_plan_repair_prompt, task_plan_response_schema,
+    build_task_plan_prompt, build_task_plan_repair_prompt, task_plan_response_schema,
     decompose_plan, generate_task_plan, parse_task_plan_output,
 )
+from app.research.normalizer import normalize_tasks
 from app.research.obligation_concern_extraction import parse_obligation_concern_output
-from app.research.plan_verification import verify_task_plan
-from app.research.pipeline import ResearchPipeline
+from app.research.plan_verification import repair_preservation_contract, verify_task_plan
+from app.research.pipeline import ResearchPipeline, _planner_context
 from app.research import pipeline as pipeline_module
 from app.storage.run_store import RunStore
 from app.storage.source_store import SourceStore
@@ -68,6 +69,79 @@ def test_complete_plan_retains_domainless_process_coverage_and_execution_input_s
         assert set(asdict(task)) == {"task_id", "goal", "domain", "depends_on", "evidence_needs", "covers_obligations", "covers_concerns"}
 
 
+@pytest.mark.parametrize("constraint", [
+    "Ensure no identified requirement is omitted",
+    "Preserve every required item in the implementation plan",
+    "Do not drop any required concern or obligation",
+    "Every identified requirement must be represented in the final plan",
+])
+def test_plan_wide_domainless_constraint_requires_coverage_without_fake_domain(constraint):
+    contract = ObligationConcernExtraction(
+        obligations=[
+            Obligation("O-AUTH", "Review authentication controls"),
+            Obligation("O-COMPLETE", constraint),
+        ]
+    )
+    request = f"Review authentication controls. {constraint}."
+    prompt = build_task_plan_prompt(request, extraction=contract)
+    assert "Keep domainless process/output O domainless" in prompt
+    assert "attach it to its deliverable task" in prompt
+    assert "O-COMPLETE" in prompt and constraint in prompt
+
+    payload = {"tasks": [{
+        "task_id": "auth-review",
+        "goal": "Review authentication controls",
+        "domain": "security",
+        "depends_on": [],
+        "evidence_needs": [],
+        "covers_obligations": ["O-AUTH"],
+        "covers_concerns": [],
+    }]}
+    incomplete = parse_task_plan_output(payload, request, contract)
+    report = verify_task_plan(incomplete)
+    assert not report.valid
+    assert report.missing_required_obligations == ("O-COMPLETE",)
+
+    payload["tasks"][0]["goal"] += ". " + constraint
+    payload["tasks"][0]["covers_obligations"].append("O-COMPLETE")
+    complete = parse_task_plan_output(payload, request, contract)
+    report = verify_task_plan(complete)
+    assert report.valid, report.errors
+    normalized, removed = normalize_tasks(complete.tasks)
+    assert removed == 0
+    assert verify_task_plan(TaskPlan(request, contract.obligations, [], normalized)).valid
+
+
+def test_planner_schema_and_prompt_separate_planning_locators_from_search_needs():
+    planning_context = "[src_planning_arch_c0000] Architecture review guidance."
+    prompt = build_task_plan_prompt(REQUEST, planning_context, extraction())
+    evidence_section = prompt.split("INPUT JSON:\n", 1)[1]
+    needs_schema = task_plan_response_schema(extraction())["properties"]["tasks"]["items"]["properties"]["evidence_needs"]
+
+    assert "[src_planning_arch_c0000] Architecture review guidance." in evidence_section
+    assert "P guides only; it adds no requirement and proves no retrieval" in prompt
+    assert "short natural-language subject search needs" in prompt
+    assert "never source, chunk, or Planning KB IDs" in needs_schema["description"]
+
+
+def test_planning_context_prompt_representation_is_compact_and_does_not_change_selected_ids():
+    hits = [
+        SourceChunk(
+            chunk_id="src_planning_database_c0000",
+            source_id="planning_database",
+            source_name="planning_database.md",
+            text="Database review separates schema, query access, and transaction consistency.",
+            index=0,
+            score=0.42,
+        )
+    ]
+    context = _planner_context(hits)
+    assert context == (
+        "src_planning_database_c0000|database:"
+        "Database review separates schema, query access, and transaction consistency."
+    )
+
+
 def test_cross_domain_megatask_cannot_cover_independent_obligations_by_word_overlap():
     plan = TaskPlan(REQUEST, extraction().obligations, [], [Task(
         "one", "Review architecture design, database design and security design. Retrieve supporting planning evidence. Produce a validated implementation plan. Do not omit any identified requirement.",
@@ -90,13 +164,45 @@ def test_explicit_missing_or_unknown_coverage_cannot_fall_back_to_text(coverage)
     assert report.missing_required_obligations
 
 
-@pytest.mark.parametrize("needs", [[], ["relevant evidence"], ["src_1234567890abcdef_c0000"], ["O999"]])
+@pytest.mark.parametrize("needs", [
+    [],
+    ["relevant evidence"],
+    ["src_1234567890abcdef_c0000"],
+    ["chunk_1234567890abcdef"],
+    ["database schema", "src_1234567890abcdef_c0000"],
+    ["O999"],
+])
 def test_positive_evidence_request_rejects_empty_or_placeholder_needs(needs):
     payload = task_payload()
     payload["tasks"][1]["evidence_needs"] = needs
     report = verify_task_plan(make_plan(payload))
     assert not report.valid
     assert any("db-review" in error and "evidence_needs" in error for error in report.errors)
+
+
+def test_evidence_locator_is_rejected_even_without_an_evidence_request():
+    plan = TaskPlan(
+        "Review database consistency",
+        [Obligation("O1", "Review database consistency")],
+        [],
+        [Task("T1", "Review database consistency", "database", evidence_needs=["src_abc123_c0000"])],
+    )
+
+    report = verify_task_plan(plan)
+    assert not report.valid
+    assert any("src_abc123_c0000" in error and "locator" in error for error in report.errors)
+
+
+def test_evidence_needs_diagnostic_identifies_task_value_and_expected_semantic_type():
+    payload = task_payload()
+    payload["tasks"][1]["evidence_needs"] = ["database schema", "src_1234567890abcdef_c0000"]
+    report = verify_task_plan(make_plan(payload))
+
+    assert not report.valid
+    diagnostic = next(error for error in report.errors if "db-review" in error and "evidence_needs" in error)
+    assert 'current value=["database schema", "src_1234567890abcdef_c0000"]' in diagnostic
+    assert "plain-language, subject-specific search phrases" in diagnostic
+    assert "locator" in diagnostic
 
 
 def test_simple_request_without_evidence_instruction_does_not_require_needs():
@@ -231,7 +337,8 @@ def test_long_repair_feedback_preserves_exact_obligation_and_dependency_diagnost
     diagnostics = "missing obligation " + "O-API " * 120 + "; unknown dependency db-review -> absent-task"
     prompt = build_task_plan_repair_prompt(REQUEST, json.dumps(task_payload()), diagnostics, extraction=extraction(), missing_obligation_ids=("O-KEEP",))
     assert diagnostics in prompt
-    assert "O-KEEP: task.goal must retain Do not omit any identified requirement" in prompt
+    plan_input = json.loads(prompt.split("INPUT: ", 1)[1])
+    assert plan_input["required_obligations"]["O-KEEP"] == "Do not omit any identified requirement"
 
 
 def test_semantic_repair_prompt_contains_only_current_plan_diagnostics_and_needed_definitions():
@@ -249,9 +356,7 @@ def test_semantic_repair_prompt_contains_only_current_plan_diagnostics_and_neede
     )
 
     current_plan = json.loads(
-        prompt.split("CURRENT TASK PLAN:\n", 1)[1].split(
-            "\n\nVERIFIER DIAGNOSTICS:", 1
-        )[0]
+        prompt.split("CURRENT TASK PLAN:\n", 1)[1].split("\nVERIFIER DIAGNOSTICS:", 1)[0]
     )
     assert current_plan == {
         "tasks": [
@@ -272,12 +377,29 @@ def test_semantic_repair_prompt_contains_only_current_plan_diagnostics_and_neede
     assert "C-SEC (domain=security): Security design" in definition_block
     assert "O-API" not in definition_block
     assert "C-API" not in definition_block
-    assert all(f"- {item}" in prompt for item in diagnostics)
+    diagnostics_text = prompt.split("VERIFIER DIAGNOSTICS:\n", 1)[1].split("\nPRESERVATION JSON:", 1)[0]
+    assert diagnostics_text.splitlines() == diagnostics
     assert "CURRENT REQUEST:" not in prompt
     assert "PLANNING EVIDENCE" not in prompt
     assert "OUTPUT PROTOCOL" not in prompt
-    assert "PRESERVATION JSON" not in prompt
     assert len(prompt) < 4000
+
+
+def test_semantic_repair_identifies_bad_evidence_need_and_locks_valid_fields():
+    plan = make_plan()
+    plan.tasks[1].evidence_needs = ["database schema", "src_1234567890abcdef_c0000"]
+    report = verify_task_plan(plan)
+    preservation = repair_preservation_contract(plan, report)
+    prompt = build_semantic_task_plan_repair_prompt(
+        plan, report.errors, preservation=preservation
+    )
+
+    assert 'current value=["database schema", "src_1234567890abcdef_c0000"]' in prompt
+    assert "replace only invalid values" in prompt
+    assert "plain-language, subject-specific search phrases" in prompt
+    locks = json.loads(prompt.split("PRESERVATION JSON:\n", 1)[1].split("\nREQUIRED DEFINITIONS:", 1)[0])
+    assert locks["db-review"] == ["goal", "domain", "depends_on", "covers_obligations", "covers_concerns"]
+    assert locks["api-review"] == ["goal", "domain", "depends_on", "evidence_needs", "covers_obligations", "covers_concerns"]
 
 
 class PlanningFixture:
