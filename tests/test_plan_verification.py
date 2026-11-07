@@ -222,3 +222,61 @@ def test_post_repair_validation_does_not_trust_invalid_repaired_plan():
 
     assert result.valid is False
     assert any("Unknown task domain" in error for error in result.errors)
+
+
+@pytest.mark.parametrize("definition,goal", [
+    ("Determine their domains", "Determine domains for identified obligations"),
+    ("Determine their dependencies", "Determine dependencies for identified obligations"),
+    ("Do not silently omit any identified requirement", "Ensure no requirement is silently omitted"),
+    ("Do not omit any identified constraint", "Preserve every identified constraint"),
+    ("Maintain user ownership", "Retain user ownership"),
+    ("Check API error responses", "Review API error responses"),
+    ("Do not disable server-side authorization", "Never disable server-side authorization"),
+    ("Do not disable authorization", "Do not disable authorization. Review authorization"),
+])
+def test_equivalent_requirement_grammar_keeps_coverage(definition, goal):
+    assert _explicit_requirement(definition, goal).valid
+
+
+@pytest.mark.parametrize("definition,goal", [
+    ("Determine their domains", "Determine implementation schedule"),
+    ("Determine their domains", "Domains for identified obligations"),
+    ("Determine their domains", "Determine domains"),
+    ("Produce an implementation plan", "Review an implementation plan"),
+    ("Do not disable authorization", "Disable authorization"),
+    ("Do not disable authorization", "Disable authorization. Do not review logging"),
+    ("Check authorization", "Do not review authorization"),
+    ("Preserve user ownership", "Review user ownership"),
+    ("Preserve all security requirements", "Preserve all API requirements"),
+    ("Do not omit any identified requirement", "Do not omit some requirement"),
+    ("Do not omit any identified requirement", "Preserve all requirements unless optional"),
+    ("Do not silently omit any identified requirement", "Silently omit all requirements"),
+    ("Review authentication", "Review authorization"),
+    ("Do not disable authorization", "Do not disable authorization. Disable authorization"),
+    ("Preserve all requirements", "Preserve all requirements. Omit all requirements"),
+    ("Check authorization", "Review authorization. Do not review authorization"),
+    ("Do not omit any identified requirement", "Do not omit any requirement without approval"),
+    ("Preserve user ownership", "Preserve user ownership only when convenient"),
+    ("Preserve all requirements", "Preserve all requirements but omit security requirements"),
+    ("Do not omit any identified constraint", "Preserve all constraints but omit security constraints"),
+    ("Preserve authorization", "Preserve authorization however disable authorization"),
+    ("Preserve all requirements", "Preserve all requirements and remove security requirements"),
+    ("Preserve all requirements", "Preserve all identified requirements"),
+    ("Preserve all requirements", "Preserve all security requirements"),
+])
+def test_coverage_id_cannot_mask_lost_subject_action_or_constraint(definition, goal):
+    result = _explicit_requirement(definition, goal)
+    assert not result.valid
+    assert result.missing_required_obligations == ("required",)
+
+
+def _explicit_requirement(definition, goal):
+    from app.research.decomposer import detect_domains
+
+    domains = detect_domains(definition)
+    return verify_task_plan(TaskPlan(
+        request=definition,
+        obligations=[Obligation("required", definition)],
+        tasks=[Task("work", goal, domains[0] if len(domains) == 1 else "api_architecture",
+                    covers_obligations=["required"], covers_concerns=[])],
+    ))

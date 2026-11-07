@@ -220,6 +220,7 @@ def test_real_adapter_schema_is_shared_by_initial_parse_and_semantic_repair(monk
     assert len(captured) == 3
     for payload in captured:
         assert payload["format"] == task_plan_response_schema(extraction())
+        assert "required definition verbatim" not in payload["messages"][0]["content"]
         assert payload["format"]["properties"]["tasks"]["items"]["properties"]["domain"]["enum"] == list(REGISTRY)
         assert payload["format"]["properties"]["tasks"]["items"]["properties"]["covers_obligations"]["items"]["enum"] == [
             item.obligation_id for item in extraction().obligations
@@ -339,3 +340,49 @@ def test_one_semantic_repair_revalidates_all_coverage_before_handoff(tmp_path, m
     else:
         assert not handoffs and run["status"] == "FAILED"
         assert not any(event["stage"] == "task_retrieval" for event in run["events"])
+
+
+def test_semantic_definition_repair_retains_subject_action_and_preservation(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from app.research.plan_verification import validate_repaired_plan
+
+    contract = ObligationConcernExtraction(
+        [Obligation("scope", "Review API limits"),
+         Obligation("ordering", "Determine their dependencies"),
+         Obligation("retention", "Do not omit any identified constraint")],
+        [Concern("limit", "API limits", "api_architecture")],
+    )
+    request = "Review API limits, determine their dependencies and do not omit any identified constraint."
+    initial = {"tasks": [{
+        "task_id": "boundary", "goal": "Review API limits",
+        "domain": "api_architecture", "depends_on": [], "evidence_needs": ["API limit contract"],
+        "covers_obligations": ["scope", "ordering", "retention"], "covers_concerns": ["limit"],
+    }]}
+    plan = parse_task_plan_output(initial, request, contract)
+    before = verify_task_plan(plan)
+    assert set(before.missing_required_obligations) == {"ordering", "retention"}
+    repaired = deepcopy(initial)
+    repaired["tasks"][0]["goal"] += "; Determine dependencies for identified obligations; Preserve every identified constraint"
+    assert validate_repaired_plan(plan, parse_task_plan_output(repaired, request, contract)).valid
+
+    class DefinitionProvider(PlanningFixture):
+        async def generate_structured(self, *, system, user, response_schema, max_output_tokens=None):
+            if "OBLIGATION_CONCERN_EXTRACTOR" in system:
+                return ProviderResult(json.dumps(contract.to_dict()))
+            assert "required definition verbatim" not in system
+            if self.plan_calls:
+                assert "Determine their dependencies" in user
+                assert "Do not omit any identified constraint" in user
+            return await super().generate_structured(system=system, user=user,
+                response_schema=response_schema, max_output_tokens=max_output_tokens)
+
+    monkeypatch.setenv("IMPLEMENTATION_PROFILE", "dev")
+    provider = DefinitionProvider([initial, repaired])
+    monkeypatch.setattr(pipeline_module, "get_provider", lambda *_: provider)
+    run = asyncio.run(ResearchPipeline(SourceStore(str(tmp_path / "sources")), RunStore(str(tmp_path / "runs"))).run(request, "C", "fixture"))
+    assert provider.plan_calls == 2
+    repair = next(event for event in run["events"] if event["stage"] == "planning_repair")
+    assert repair["attempt"] == 1 and repair["accepted"]
+    handoff = next(event for event in run["events"] if event["stage"] == "validated_plan_handoff")
+    assert handoff["verification_valid"]
+    assert set(handoff["task_coverage"]["boundary"]["obligation_ids"]) == {"scope", "ordering", "retention"}

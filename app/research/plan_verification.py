@@ -517,12 +517,112 @@ def _concern_text_for_coverage(concern: object) -> str:
 
 
 def _retains_text(task_text: str, source_text: str) -> bool:
-    task_terms = terms(task_text) - _LOW_SIGNAL_TERMS
-    source_terms = terms(source_text) - _LOW_SIGNAL_TERMS
-    if not task_terms or not source_terms:
-        return False
+    """Bounded grammatical equivalence, with subject/action/polarity checks.
 
-    return source_terms.issubset(task_terms)
+    This is not a general semantic judge. Unknown paraphrases fail closed. Each
+    required statement must be retained in one clause, so unrelated negation
+    elsewhere in a goal cannot satisfy a prohibition.
+    """
+    source = _coverage_clause(source_text)
+    targets = [_coverage_clause(clause) for clause in re.split(
+        r"[;\n]+|\.(?=\s|$)|\b(?:but|however|yet)\b|"
+        r"\band\b(?=\s+(?:omit|drop|remove|delete|discard|disable|bypass|overwrite)\b)",
+        task_text, flags=re.IGNORECASE,
+    )]
+    for target in targets:
+        source_words, target_words = terms(source), terms(target)
+        references = source_words & {"their", "its"}
+        if references - target_words:
+            # A resolved reference needs an explicit requirement-bearing object;
+            # simply deleting the pronoun must not erase the subject.
+            if not target_words & terms("obligation requirement concern task"):
+                continue
+        ignored = _LOW_SIGNAL_TERMS | {"their", "its"}
+        # Preservation has a subject too: "preserve requirements" must not be
+        # satisfied by preserving unrelated objects.
+        if "preserve" in source_words:
+            ignored = ignored - terms("requirement concern task")
+            source_object = re.search(r"\bpreserve all (.+?)(?=,|\band\b|$)", source)
+            target_object = re.search(r"\bpreserve all (.+?)(?=,|\band\b|$)", target)
+            if source_object and target_object:
+                if terms(target_object.group(1)) - terms(source_object.group(1)):
+                    # All security/identified requirements is only a subset of
+                    # all requirements; adding that qualifier is not retention.
+                    continue
+                if "identified" not in target_words:
+                    source_words.discard("identified")
+            subject = source_words - ignored - {"preserve", "all", "identified"}
+            if subject and any(
+                re.match(r"^(?:silently\s+)?(?:disable|delete|remove|discard|bypass|overwrite)\b", other)
+                and subject.issubset(terms(other) - ignored)
+                for other in targets
+            ):
+                return False
+        # A second clause must not explicitly contradict the very same subject
+        # and action that an otherwise matching clause promises to preserve.
+        for other in targets:
+            other_words = terms(other)
+            opposite = (_negated_actions(source) ^ _negated_actions(other)) & source_words & other_words
+            subject = source_words - ignored - opposite - {"not", "no", "do", "all", "identified"}
+            if opposite and subject and subject.issubset(other_words - ignored):
+                return False
+        required = source_words - ignored
+        available = target_words - ignored
+        if not required or not required.issubset(available):
+            continue
+        # Review/check/etc. are interchangeable actions, not optional actions.
+        review_actions = terms("review check verify assess analyze analysis")
+        if source_words & review_actions and not target_words & review_actions:
+            continue
+        if _negated_actions(source) != (_negated_actions(target) & source_words):
+            continue
+        if (target_words - source_words) & terms("unless except without if when provided only partially sometimes"):
+            continue
+        return True
+    return False
+
+
+def _coverage_clause(text: str) -> str:
+    """Normalize only bounded grammatical forms; leave technical words intact."""
+    text = text.casefold().strip(" .;\n")
+    text = re.sub(r"\b(?:don't|do not|doesn't|does not)\b", "do not", text)
+    text = re.sub(r"\bcannot\b", "can not", text)
+    # Universal non-omission and universal preservation express the same
+    # constraint. Keep the full object/property text, not just the action.
+    omission = r"(?:omit(?:ted|ting|s)?|drop(?:ped|ping|s)?)"
+    active = re.fullmatch(
+        rf"(?:ensure\s+)?(?:do\s+)?(?:not|never)\s+(?:silently\s+)?{omission}\s+(?:any|all|every)\s+(.+)", text
+    )
+    passive = re.fullmatch(
+        rf"(?:ensure\s+)?no\s+(.+?)\s+(?:(?:is|are|be)\s+)?(?:silently\s+)?{omission}", text
+    )
+    if active or passive:
+        subject = (active or passive).group(1)
+        return "preserve all " + subject
+    positive_omission = re.fullmatch(rf"(?:silently\s+)?{omission}\s+(.+)", text)
+    if positive_omission:
+        subject = re.sub(r"^(?:any|all|every)\s+", "all ", positive_omission.group(1))
+        return "not preserve " + subject
+    text = re.sub(r"\b(?:keep|retain|maintain|preserve)(?:s|d|ed|ing)?\b", "preserve", text)
+    if re.match(r"^(?:ensure\s+)?preserve\s+(?:all|every)\b", text):
+        text = re.sub(r"^ensure\s+", "", text)
+        text = re.sub(r"\bevery\b", "all", text)
+    text = re.sub(
+        r"\b(?:reviews?|reviewing|checks?|checking|verif(?:y|ies|ying)|assess(?:es|ing)?|analy[sz](?:e|es|ing)|analysis)\b",
+        "review", text,
+    )
+    text = re.sub(r"\bdo not\b|\bnever\b", "not", text)
+    return text
+
+
+def _negated_actions(text: str) -> set[str]:
+    return {
+        token
+        for action in re.findall(
+            r"\b(?:not|never|without)\s+(?:(?:\w+ly|be|to)\s+)*(\w+)", text
+        )
+        for token in terms(action)
+    }
 
 
 def _requests_supporting_evidence(plan: TaskPlan) -> bool:

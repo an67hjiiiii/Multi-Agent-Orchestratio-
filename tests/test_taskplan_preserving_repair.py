@@ -171,8 +171,8 @@ def test_repair_cannot_flip_polarity_of_verified_goal_with_same_words():
         "Do not omit any identified constraint.", "Omit any identified constraint. Do not review."
     )
     candidate = parse_task_plan_output(payload, REQUEST, requirements())
-    # Token coverage alone is insufficient to protect an existing good goal.
-    assert verify_task_plan(candidate).valid
+    # Semantic verification now rejects the flipped prohibition directly too.
+    assert not verify_task_plan(candidate).valid
     result = validate_repaired_plan(original, candidate)
     assert not result.valid
     assert any("lost valid goal content" in error for error in result.errors)
